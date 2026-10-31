@@ -83,9 +83,21 @@ class Fault {
         foreach (char c in s) { if (c == '\\') { n++; continue; } b.Append('\\', c == '"' ? n * 2 + 1 : n); b.Append(c); n = 0; }
         b.Append('\\', n * 2); return b.Append('"').ToString();
     }
+    static string LongPath(string path) {
+        if (path.StartsWith(@"\\?\")) return path;
+        string full = Path.GetFullPath(path);
+        return full.StartsWith(@"\\") ? @"\\?\UNC\" + full.Substring(2) : @"\\?\" + full;
+    }
     static int Main(string[] args) {
+        AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+        AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
+        try { return Run(args); }
+        catch (Exception error) { Console.Error.WriteLine("Fault injector failed: " + error); return 97; }
+    }
+    static int Run(string[] args) {
         if (args.Length > 1 && args[0] == "cat" && args[1].StartsWith("fldata:")) {
             string root = Environment.GetEnvironmentVariable("RCLONE_CONFIG_FLDATA_REMOTE");
+            root = LongPath(root);
             string f = Directory.GetFiles(root, "*", SearchOption.AllDirectories).First();
             using (var stream = File.Open(f, FileMode.Open, FileAccess.Write, FileShare.None)) stream.WriteByte(0);
         }
@@ -117,6 +129,7 @@ class Fault {
     $faultError = $null
     try { $faultEngine.Convert($faultRoot, $password, (New-Object FolderLock.Work)) } catch { $faultError = $_.Exception.ToString() }
     Assert ($null -ne $faultError -and $faultError.Contains('密文回读验证失败')) ('Expected verification failure, got: ' + $faultError)
+    Assert (-not $faultError.Contains('Fault injector failed:')) ('Fault injector crashed: ' + $faultError)
     Assert ((Hash $original) -eq $originalHash) 'Verification failure deleted or modified source'
     Assert ([FolderLock.VaultEngine]::Read($faultRoot).State -eq 'converting') 'Failed conversion shown as ready'
     $engine.Convert($faultRoot, $password, (New-Object FolderLock.Work))

@@ -98,12 +98,18 @@ try {
     $previousRclone=$env:FOLDERLOCK_TEST_RCLONE
     $env:FOLDERLOCK_TEST_RCLONE=Join-Path $PSScriptRoot 'build\tools\rclone.exe'
     try {
-        $faultRoot=Join-Path $base 'fault';[void][IO.Directory]::CreateDirectory($faultRoot)
+        $faultRoot=Join-Path $base ('fault-'+('x'*32));[void][IO.Directory]::CreateDirectory($faultRoot)
         $faultFile=Join-Path $faultRoot 'sample.webm';[IO.File]::WriteAllBytes($faultFile,$bytes)
         Set-Content -LiteralPath $faultFile -Stream Zone.Identifier -Value $zone -NoNewline -Encoding UTF8
         $faultEngine=New-Object FolderLock.VaultEngine($exe)
         $failure=$null;try{$faultEngine.Convert($faultRoot,$password,(New-Object FolderLock.Work))}catch{$failure=$_.Exception.ToString()}
         Assert ($failure -and $failure.Contains('密文回读验证失败')) 'Metadata fault was not detected'
+        Assert (-not $failure.Contains('Fault injector failed:')) ('Fault injector crashed: '+$failure)
+        $metadataRoot='\\?\'+(Join-Path $faultRoot '.folderlock\keycheck')
+        $damaged=@([IO.Directory]::GetFiles($metadataRoot,'*',[IO.SearchOption]::AllDirectories) | Where-Object {(New-Object IO.FileInfo($_)).Length -gt 100})
+        Assert ($damaged.Count -eq 1) 'Expected one encrypted origin record'
+        Assert (($damaged[0].Length-4) -gt 260) 'Fault injection did not exercise a long ciphertext path'
+        Assert ([IO.File]::ReadAllBytes($damaged[0])[0] -eq 0) 'Long-path origin ciphertext was not damaged'
         Assert ((Get-FileHash -LiteralPath $faultFile).Hash -eq $record.SHA256) 'Origin verification failure deleted video'
         Assert ([Convert]::ToBase64String([byte[]](Get-Content -LiteralPath $faultFile -Stream Zone.Identifier -Encoding Byte -ReadCount 0)) -ceq [Convert]::ToBase64String($zoneBytes)) 'Origin verification failure lost stream'
         Assert ([FolderLock.VaultEngine]::Read($faultRoot).State -eq 'converting') 'Origin backup failure shown as complete'
