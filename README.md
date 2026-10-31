@@ -59,7 +59,7 @@ Windows 本地文件夹加密工具。粘贴目录地址、设置密码后，逐
 
 ## 安全边界
 
-2.4.2 支持常见音视频文件的 `Zone.Identifier` 下载来源标记（至多 1 MiB）。先将标记的原始字节、原文件相对路径、长度和 SHA-256 另行加密归档到内部 `keycheck` 树，完整回读校验并刷新密文后才删除源文件；不直接删除来源标记。未知流、超大标记及非音视频文件上的标记仍会拒绝处理并保留原文件。支持的扩展名：webm、mp4、mkv、mov、avi、m4v、mpeg、mpg、ts、m2ts、mp3、m4a、aac、wav、flac、ogg、opus。
+支持常见音视频及图片文件的 `Zone.Identifier` 下载来源标记（至多 1 MiB）。先将标记的原始字节、原文件相对路径、长度和 SHA-256 另行加密归档到内部 `keycheck` 树，完整回读校验并刷新密文后才删除源文件；不直接删除来源标记。未知流、超大标记及其他类型文件上的标记仍会拒绝处理并保留原文件。支持的扩展名：webm、mp4、mkv、mov、avi、m4v、mpeg、mpg、ts、m2ts、mp3、m4a、aac、wav、flac、ogg、opus、gif、jpg、jpeg、png、webp、bmp、tif、tiff、avif、heic、heif。
 
 挂载视图不模拟 NTFS 备用流，归档的标记不会自动变成挂载文件的下载警告；归档按首次转换时的路径和内容哈希保留，不随以后重命名/编辑更新。需要恢复记录时，先安全锁定，在程序目录运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\Export-DownloadOrigins.ps1 -Folder "D:\Documents\Private" -Destination "D:\OriginExport"`，输入密码，导出到尚不存在的外部目录。JSON 的 `Data` 为原始流字节的 Base64；恢复到具体文件前应核对记录的 SHA-256。导出记录为明文，可能包含下载网址，完整备份保险箱则仍应复制整个 `.folderlock` 存储目录。
 
@@ -90,6 +90,10 @@ Windows 本地文件夹加密工具。粘贴目录地址、设置密码后，逐
 同时修正写缓存的 Windows 文件名转义与逻辑名称之间的映射，锁定验证和异常恢复按正确名称访问密文。回归覆盖全角标点、类似引号的字符、结尾全角句点/空格符号的编辑保存，以及全角标点文件的崩溃恢复；转换后的文件仍保留原修改时间。
 
 ## 源码与构建
+
+修复 UTF-8 控制台环境下加密报 `corrupted on transfer: sizes differ` 的问题：.NET Framework 的重定向标准输入可能自动写入 3 字节 BOM，导致二进制传输长度不符。现在启动加密子进程时使用不带 BOM 的输入编码，随后恢复原编码；仍执行完整回读和 SHA-256 校验。旧版本还可能把 BOM 纳入密码与盐输入，直接改用新方式会导致校验文件报 `error listing: directory not found`。新版对未标记输入格式的保险箱验证新旧两种密钥方式，验证成功后沿用原密钥，并在后续正常保存配置时记录输入格式；不修改已有密文格式。遇到这些错误时，关闭旧程序、重新构建，再用原密码继续加密；不要删除现有 `.folderlock`。回归命令：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\binary-input-test.ps1`。
+
+日常重新构建：双击仓库根目录的 `Rebuild.cmd`，或运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-App.ps1`。缺少 rclone 时会自动下载并核对官方 SHA-256；构建和打包成功后，自动创建或更新当前用户开始菜单中的 `FolderLock.lnk`，目标始终为本仓库的 `dist\FolderLock.exe`，同时更新工作目录和图标。之后按 Win 搜索 FolderLock 即可启动新版。移动仓库后重新构建即可刷新引用。构建前请先在 App 中安全锁定全部并正常退出；脚本不会强制关闭程序。仅打包、不更新本机入口时使用 `-SkipShortcut`。
 
 先下载固定版本 rclone（核对官方 SHA256SUMS）并安装 WinFsp：
 

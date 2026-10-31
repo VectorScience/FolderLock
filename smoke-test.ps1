@@ -94,10 +94,12 @@ class Fault {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = input,
             RedirectStandardOutput = true, RedirectStandardError = true
         };
+        // The forwarding shim must not add a UTF-8 BOM to the binary input.
+        Console.InputEncoding = new System.Text.UTF8Encoding(false);
         using (var p = Process.Start(psi)) {
             var output = p.StandardOutput.BaseStream.CopyToAsync(Console.OpenStandardOutput());
             var error = p.StandardError.BaseStream.CopyToAsync(Console.OpenStandardError());
-            if (input) { Console.OpenStandardInput().CopyTo(p.StandardInput.BaseStream); p.StandardInput.Close(); }
+            if (input) { Console.OpenStandardInput().CopyTo(p.StandardInput.BaseStream); p.StandardInput.BaseStream.Close(); }
             p.WaitForExit(); output.Wait(); error.Wait(); return p.ExitCode;
         }
     }

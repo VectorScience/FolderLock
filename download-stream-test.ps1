@@ -1,4 +1,5 @@
-﻿$ErrorActionPreference='Stop'
+﻿param([switch]$SkipFaultInjection)
+$ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'FolderLock.ps1') -LibraryOnly
 $base=Join-Path $PSScriptRoot ('.test-download-stream-'+[guid]::NewGuid().ToString('N'))
 function Assert($condition,[string]$message){if(-not $condition){throw $message}}
@@ -50,6 +51,25 @@ try {
     $engine.ExportDownloadOrigins($root,$password,$afterMount)
     $afterRecord=Get-Content -LiteralPath (Get-ChildItem -LiteralPath $afterMount -File | Select-Object -First 1).FullName -Raw -Encoding UTF8 | ConvertFrom-Json
     Assert ($afterRecord.Data -ceq $record.Data) 'Origin archive lost after original-path mount/rename/lock'
+    $images=Join-Path $base 'images';[void][IO.Directory]::CreateDirectory($images)
+    $imageNames=@('0.gif','photo.jpg','icon.png','drawing.webp')
+    foreach($imageName in $imageNames) {
+        $imageFile=Join-Path $images $imageName
+        [IO.File]::WriteAllBytes($imageFile,[byte[]](71,73,70,56,57,97,0,1,2,3))
+        Set-Content -LiteralPath $imageFile -Stream Zone.Identifier -Value $zone -NoNewline -Encoding UTF8
+    }
+    $engine.Convert($images,$password,(New-Object FolderLock.Work))
+    Assert ([FolderLock.VaultEngine]::Read($images).State -eq 'ready') 'Downloaded images were not encrypted'
+    $imageExport=Join-Path $base 'image-export'
+    $engine.ExportDownloadOrigins($images,$password,$imageExport)
+    $imageRecords=@(Get-ChildItem -LiteralPath $imageExport -File | ForEach-Object {Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json})
+    Assert ($imageRecords.Count -eq $imageNames.Count) 'Image origin records missing'
+    foreach($imageName in $imageNames) {
+        $imageRecord=@($imageRecords | Where-Object {$_.Path -ceq $imageName})
+        Assert ($imageRecord.Count -eq 1) ('Image origin record missing: '+$imageName)
+        Assert ($imageRecord[0].Data -ceq [Convert]::ToBase64String($zoneBytes)) ('Image origin bytes changed: '+$imageName)
+        Assert (-not(Test-Path -LiteralPath (Join-Path $images $imageName))) ('Image plaintext remains: '+$imageName)
+    }
     $unknown=Join-Path $base 'unknown';[void][IO.Directory]::CreateDirectory($unknown)
     $unknownFile=Join-Path $unknown 'custom.webm';[IO.File]::WriteAllText($unknownFile,'keep')
     Set-Content -LiteralPath $unknownFile -Stream extra -Value 'application metadata' -NoNewline
@@ -62,6 +82,7 @@ try {
     Set-Content -LiteralPath $program -Stream Zone.Identifier -Value $zone -NoNewline
     $rejected=$false;try{$engine.Convert($programs,$password,(New-Object FolderLock.Work))}catch{$rejected=$true}
     Assert ($rejected -and (Test-Path -LiteralPath $program)) 'Executable origin mark bypassed'
+    if (-not $SkipFaultInjection) {
     # Fault injection still uses real rclone encryption. Only origin verification is damaged.
     $smoke=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'smoke-test.ps1'))
     $begin=$smoke.IndexOf("`$shimSource = @'")+"`$shimSource = @'".Length
@@ -89,7 +110,8 @@ try {
         $engine.Convert($faultRoot,$password,(New-Object FolderLock.Work))
         Assert ([FolderLock.VaultEngine]::Read($faultRoot).State -eq 'ready') 'Retry after origin fault failed'
     } finally {$env:FOLDERLOCK_TEST_RCLONE=$previousRclone}
-    'PASS: downloaded media encrypts byte-exactly, source mark is encrypted and recoverable, unknown streams remain intact'
+    }
+    'PASS: downloaded media and images encrypt, source marks are recoverable, unknown streams remain intact'
 } finally {
     $full=[IO.Path]::GetFullPath($base)
     if(-not $full.StartsWith(($PSScriptRoot.TrimEnd('\')+'\'),[StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($full) -notlike '.test-download-stream-*'){throw 'Unsafe cleanup'}
