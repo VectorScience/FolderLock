@@ -11,9 +11,13 @@ try {
         $zip = Join-Path $tools $name
         Invoke-WebRequest -UseBasicParsing -Uri "https://downloads.rclone.org/v1.75.2/$name" -OutFile $zip
         $checks = (Invoke-WebRequest -UseBasicParsing -Uri 'https://downloads.rclone.org/v1.75.2/SHA256SUMS').Content
-        $line = @($checks -split "`n" | Where-Object { $_.TrimEnd() -match (' ' + [regex]::Escape($name) + '$') })
+        # Windows PowerShell 5.1 returns octet-stream responses as byte arrays.
+        if ($checks -is [byte[]]) { $checks = [System.Text.Encoding]::UTF8.GetString($checks) }
+        if ($checks -isnot [string]) { throw '官方校验清单响应不是有效文本。' }
+        $pattern = '^\s*([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($name) + '\s*$'
+        $line = @($checks -split "`n" | ForEach-Object { [regex]::Match($_, $pattern) } | Where-Object { $_.Success })
         if ($line.Count -ne 1) { throw '官方校验清单中未找到唯一的 rclone 安装包。' }
-        $expected = ($line[0] -split '\s+')[0]
+        $expected = $line[0].Groups[1].Value
         if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $expected) { throw 'rclone SHA256 校验失败。' }
         Expand-Archive -LiteralPath $zip -DestinationPath $tools -Force
         Copy-Item -LiteralPath (Join-Path $tools 'rclone-v1.75.2-windows-amd64\rclone.exe') -Destination $target

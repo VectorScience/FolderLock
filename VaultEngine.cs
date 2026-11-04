@@ -23,6 +23,7 @@ namespace FolderLock {
         public string Salt;
         public string State = "initializing";
         public string FilenameEncoding;
+        public string InputFormat;
     }
     public sealed class NameStep { public string Source; public string Destination; public bool Directory; }
     public sealed class NameMigration { public int Next; public List<NameStep> Steps = new List<NameStep>(); }
@@ -266,6 +267,7 @@ namespace FolderLock {
             }
             b.Append('\\', slashes * 2); return b.Append('"').ToString();
         }
+        static readonly object ProcessStartGate = new object();
         Process Start(string[] args, Dictionary<string,string> env, bool input) {
             var psi = new ProcessStartInfo(exe) {
                 Arguments = String.Join(" ", args.Concat(new[] {"--config", "", "--ask-password=false", "--log-level", "ERROR", "--retries", "1"}).Select(Quote)),
@@ -276,7 +278,17 @@ namespace FolderLock {
             foreach (string k in psi.EnvironmentVariables.Keys.Cast<string>().ToArray())
                 if (k.StartsWith("RCLONE_", StringComparison.OrdinalIgnoreCase)) psi.EnvironmentVariables.Remove(k);
             if (env != null) foreach (var kv in env) psi.EnvironmentVariables[kv.Key] = kv.Value;
-            return Process.Start(psi);
+            // .NET Framework constructs redirected stdin using Console.InputEncoding
+            // and enables AutoFlush immediately, which can emit a BOM before any data.
+            // It has no ProcessStartInfo.StandardInputEncoding override. Serialize our
+            // starts, use a BOM-free encoding during construction, then restore it.
+            lock (ProcessStartGate) {
+                Encoding previous = Console.InputEncoding;
+                try {
+                    if (input) Console.InputEncoding = new UTF8Encoding(false);
+                    return Process.Start(psi);
+                } finally { if (input) Console.InputEncoding = previous; }
+            }
         }
         public string Command(string[] args, Dictionary<string,string> env, string input) {
             using (var p = Start(args, env, input != null)) {
@@ -298,7 +310,9 @@ namespace FolderLock {
                 Exception inputError = null;
                 try { source.CopyTo(p.StandardInput.BaseStream, 1024 * 1024); }
                 catch (Exception e) { inputError = e; }
-                finally { try { p.StandardInput.Close(); } catch (IOException e) { if (inputError == null) inputError = e; } }
+                // This is a binary pipe. Closing the text writer can flush its UTF-8
+                // preamble after the payload on .NET Framework (Console encoding).
+                finally { try { p.StandardInput.BaseStream.Close(); } catch (IOException e) { if (inputError == null) inputError = e; } }
                 p.WaitForExit();
                 if (p.ExitCode != 0) throw new IOException("密文写入失败，源文件已保留：" + errors.Result, inputError);
                 if (inputError != null) throw new IOException("读取源文件或传输中断，源文件已保留。", inputError);
@@ -310,8 +324,25 @@ namespace FolderLock {
             return EnvironmentForStore(Store(root), password, info);
         }
         Dictionary<string,string> EnvironmentForStore(string store, string password, VaultInfo info) {
-            string secret = Command(new[] {"obscure", "-"}, null, password);
-            string salt = Command(new[] {"obscure", "-"}, null, info.Salt);
+            if (info.InputFormat == null && info.State != "initializing") {
+                var modern = BuildEnvironmentForStore(store, password, info, false);
+                try { VerifyKey(info, modern); info.InputFormat = "utf8"; return modern; }
+                catch (IOException) {
+                    var legacy = BuildEnvironmentForStore(store, password, info, true);
+                    try { VerifyKey(info, legacy); }
+                    catch (IOException e) { throw new IOException("密码不正确或保险箱校验文件损坏；已检查新旧输入编码，原文件和密文均保留。", e); }
+                    info.InputFormat = "utf8-bom";
+                    return legacy;
+                }
+            }
+            return BuildEnvironmentForStore(store, password, info, info.InputFormat == "utf8-bom");
+        }
+        Dictionary<string,string> BuildEnvironmentForStore(string store, string password, VaultInfo info, bool legacyBom) {
+            // Preserve keys of vaults created when redirected stdin emitted a BOM.
+            // Authenticate the key-check before selecting this compatibility mode.
+            string inputPrefix = legacyBom ? "\uFEFF" : "";
+            string secret = Command(new[] {"obscure", "-"}, null, inputPrefix + password);
+            string salt = Command(new[] {"obscure", "-"}, null, inputPrefix + info.Salt);
             var env = new Dictionary<string,string>();
             foreach (string name in new[] {"FLDATA", "FLMETA"}) {
                 string prefix = "RCLONE_CONFIG_" + name + "_";
@@ -346,7 +377,7 @@ namespace FolderLock {
                 string data = Path.Combine(Store(root), "data");
                 if (Directory.Exists(data)) {
                     var oldEnv = EnvironmentFor(root, password, info);
-                    var newInfo = new VaultInfo { Id = info.Id, Salt = info.Salt, FilenameEncoding = "base32768" };
+                    var newInfo = new VaultInfo { Id = info.Id, Salt = info.Salt, FilenameEncoding = "base32768", InputFormat = info.InputFormat };
                     var newEnv = EnvironmentFor(root, password, newInfo);
                     foreach (string path in Directory.GetFileSystemEntries(Long(data), "*", SearchOption.AllDirectories).Select(Unlong).OrderByDescending(x => x.Count(c => c == '\\'))) {
                         string leaf = Path.GetFileName(path);
@@ -412,7 +443,7 @@ namespace FolderLock {
                 if (existing) info = Read(root);
                 else {
                     byte[] salt = new byte[32]; using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(salt);
-                    info = new VaultInfo { Id = Guid.NewGuid().ToString("N"), Salt = System.Convert.ToBase64String(salt), FilenameEncoding = "base32768" };
+                    info = new VaultInfo { Id = Guid.NewGuid().ToString("N"), Salt = System.Convert.ToBase64String(salt), FilenameEncoding = "base32768", InputFormat = "utf8" };
                     Save(root, info);
                 }
                 if (info.State == "ready") throw new IOException("该目录已经加密。请使用解锁，或在挂载盘中添加文件。");
