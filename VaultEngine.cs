@@ -486,9 +486,6 @@ namespace FolderLock {
             if (modified.HasValue) File.SetLastWriteTimeUtc(Long(DataPath(root, encoded)), modified.Value);
             using (var stream = new FileStream(Long(DataPath(root, encoded)), FileMode.Open, FileAccess.ReadWrite, FileShare.Read)) stream.Flush(true);
         }
-        static bool IsMedia(string path) {
-            return new[] {".webm", ".mp4", ".mkv", ".mov", ".avi", ".m4v", ".mpeg", ".mpg", ".ts", ".m2ts", ".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus"}.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase);
-        }
         static bool ValidateStreams(string path) {
             StreamData stream; bool origin = false;
             IntPtr find = FindFirstStreamW(Long(path), 0, out stream, 0);
@@ -499,7 +496,7 @@ namespace FolderLock {
             try {
                 do {
                     if (stream.Name == "::$DATA") continue;
-                    if (stream.Name.Equals(":Zone.Identifier:$DATA", StringComparison.OrdinalIgnoreCase) && IsMedia(path) && stream.Size <= 1048576) origin = true;
+                    if (stream.Name.Equals(":Zone.Identifier:$DATA", StringComparison.OrdinalIgnoreCase) && stream.Size <= 1048576) origin = true;
                     else throw new IOException("文件含有暂不支持的备用数据流 " + stream.Name + "，已停止且保留原文件，避免丢失数据：" + path);
                 } while (FindNextStreamW(find, out stream));
                 int error = Marshal.GetLastWin32Error(); if (error != 38) throw new Win32Exception(error);

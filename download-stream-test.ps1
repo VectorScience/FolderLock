@@ -56,12 +56,24 @@ try {
     $rejected=$false;try{$engine.Convert($unknown,$password,(New-Object FolderLock.Work))}catch{$rejected=$true}
     Assert $rejected 'Unknown stream silently accepted'
     Assert ((Get-Content -LiteralPath $unknownFile -Stream extra -Raw) -ceq 'application metadata') 'Unknown stream altered'
-    # A source mark on executable content is not silently removed as a media exception.
+    # Executable source marks are archived with the same byte-exact protection.
     $programs=Join-Path $base 'programs';[void][IO.Directory]::CreateDirectory($programs)
     $program=Join-Path $programs 'sample.exe';[IO.File]::WriteAllText($program,'keep executable mark')
     Set-Content -LiteralPath $program -Stream Zone.Identifier -Value $zone -NoNewline
-    $rejected=$false;try{$engine.Convert($programs,$password,(New-Object FolderLock.Work))}catch{$rejected=$true}
-    Assert ($rejected -and (Test-Path -LiteralPath $program)) 'Executable origin mark bypassed'
+    $programZone=[Convert]::ToBase64String([byte[]](Get-Content -LiteralPath $program -Stream Zone.Identifier -Encoding Byte -ReadCount 0))
+    $engine.Convert($programs,$password,(New-Object FolderLock.Work))
+    Assert ([FolderLock.VaultEngine]::Read($programs).State -eq 'ready') 'Executable origin mark rejected'
+    $programOrigins=Join-Path $base 'program-origins'
+    $engine.ExportDownloadOrigins($programs,$password,$programOrigins)
+    $programRecord=Get-Content -LiteralPath (Get-ChildItem -LiteralPath $programOrigins -File | Select-Object -First 1).FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert ($programRecord.Path -ceq 'sample.exe' -and $programRecord.Data -ceq $programZone) 'Executable origin mark lost'
+    # Oversized metadata must remain intact rather than being silently discarded.
+    $large=Join-Path $base 'large';[void][IO.Directory]::CreateDirectory($large)
+    $largeFile=Join-Path $large 'sample.txt';[IO.File]::WriteAllText($largeFile,'keep')
+    Set-Content -LiteralPath $largeFile -Stream Zone.Identifier -Value (New-Object byte[] 1048577) -Encoding Byte -NoNewline
+    $rejected=$false;try{$engine.Convert($large,$password,(New-Object FolderLock.Work))}catch{$rejected=$true}
+    Assert ($rejected -and [IO.File]::ReadAllText($largeFile) -ceq 'keep') 'Oversized origin accepted or source altered'
+    Assert (([byte[]](Get-Content -LiteralPath $largeFile -Stream Zone.Identifier -Encoding Byte -ReadCount 0)).Length -eq 1048577) 'Oversized origin lost'
     # Fault injection still uses real rclone encryption. Only origin verification is damaged.
     $smoke=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'smoke-test.ps1'))
     $begin=$smoke.IndexOf("`$shimSource = @'")+"`$shimSource = @'".Length

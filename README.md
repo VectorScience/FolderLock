@@ -1,4 +1,4 @@
-﻿# FolderLock 2.4.2
+﻿# FolderLock 2.4.4
 
 Windows 本地文件夹加密工具。粘贴目录地址、设置密码后，逐个转换文件：生成密文 → 解密回读 → 比对字节数和 SHA-256 → 刷新密文到磁盘 → 删除对应明文。内容、文件名和子目录名由 **rclone crypt** 加密，使用 **WinFsp** 挂载后按需读取大文件。2.2 默认直接在原目录路径访问，下载器无需修改保存位置。
 
@@ -12,7 +12,7 @@ Windows 本地文件夹加密工具。粘贴目录地址、设置密码后，逐
 
 密文存储目录使用 `Hidden + System` 属性，勾选“隐藏的项目”不足以显示；可直接在地址栏输入完整的 `D:\Documents\Private.folderlock`，或在文件夹选项中取消“隐藏受保护的操作系统文件”。这两个属性仅减少误操作，内容保护由 rclone crypt 提供。微软 PowerToys 的 [File Locksmith](https://learn.microsoft.com/en-us/windows/powertoys/file-locksmith) 用于查找文件占用，与 FolderLock 无关。
 
-完整解压 [FolderLock-2.4.2-Windows.zip](packages/FolderLock-2.4.2-Windows.zip)，保持 `FolderLock.exe` 和 `rclone.exe` 在同一目录。首次运行 `FolderLock.exe`，点击“准备挂载组件”安装 WinFsp；已安装时无需重装。面向 Windows x64，使用系统自带的 Windows PowerShell 5.1 / .NET Framework 4.x。
+完整解压 [FolderLock-2.4.4-Windows.zip](packages/FolderLock-2.4.4-Windows.zip)，保持 `FolderLock.exe` 和 `rclone.exe` 在同一目录。首次运行 `FolderLock.exe`，点击“准备挂载组件”安装 WinFsp；已安装时无需重装。面向 Windows x64，使用系统自带的 Windows PowerShell 5.1 / .NET Framework 4.x。
 
 1. 粘贴普通文件夹的完整地址，也可点击“浏览”。
 2. 点击“加密 / 继续加密”，首次设置并确认至少 8 个字符的密码。不同目录可设置不同密码。
@@ -25,6 +25,12 @@ Windows 本地文件夹加密工具。粘贴目录地址、设置密码后，逐
 **存储位置：**例如访问路径是 `D:\Documents\Private`，真实密文位于同盘相邻的隐藏存储目录 `D:\Documents\Private.folderlock`。原路径是工具管理的固定目录入口，解锁时指向加密文件系统，锁定时指向只读的解锁入口。**备份必须包含整个 `Private.folderlock`，不能只备份 Private 的入口；不要删除存储目录或手工修改内部文件。** 密码验证标记、随机盐、状态及恢复缓存也在此存储目录内。最近目录记录不是恢复密文所必需的。
 
 普通程序在锁定期间写入原路径会被拒绝。更新后的 OnlineVideoDownloader 只在原有流程准备写入目标目录时检查 FolderLock：目录已锁定则弹出密码框，成功解锁后继续原来的保存操作。下载位置、缓存和拼接流程保持原样；取消密码框、密码错误或保存失败时保留下载数据并显示恢复位置。密码只在 FolderLock 内使用；保存后目录保持解锁，使用完仍需安全锁定。
+
+## 私密播放
+
+在 FolderLock 中选择加密目录，点击“私密播放…”。目录已锁定时输入密码，随后在内置窗口中选择视频。按 Enter 或双击打开，可播放、暂停，或点击和拖动进度条定位。速度可选 0.25× 到 2×。左右方向键跳转 5 秒，按住 Ctrl 跳转 30 秒。按 F11、点击“全屏”或双击画面切换全屏，按 Esc 退出。视频格式取决于 Windows 支持的解码器。
+
+内置窗口直接读取解锁目录中的视频。FolderLock 不保存视频播放记录或缩略图，也不启动 Windows 媒体播放器。关闭播放窗口后，目录仍处于解锁状态。点击“安全锁定全部”会先关闭播放窗口，再锁定目录。Windows 媒体播放器中已有的记录可在其“最近媒体”列表中移除。
 
 ## 登录后恢复入口与单一锁图标
 
@@ -59,7 +65,7 @@ Windows 本地文件夹加密工具。粘贴目录地址、设置密码后，逐
 
 ## 安全边界
 
-2.4.2 支持常见音视频文件的 `Zone.Identifier` 下载来源标记（至多 1 MiB）。先将标记的原始字节、原文件相对路径、长度和 SHA-256 另行加密归档到内部 `keycheck` 树，完整回读校验并刷新密文后才删除源文件；不直接删除来源标记。未知流、超大标记及非音视频文件上的标记仍会拒绝处理并保留原文件。支持的扩展名：webm、mp4、mkv、mov、avi、m4v、mpeg、mpg、ts、m2ts、mp3、m4a、aac、wav、flac、ogg、opus。
+2.4.4 支持所有文件类型（包括文档、压缩包、程序及无扩展名文件）的 `Zone.Identifier` 下载来源标记（至多 1 MiB）。先将标记的原始字节、原文件相对路径、长度和 SHA-256 另行加密归档到内部 `keycheck` 树，完整回读校验并刷新密文后才删除源文件；不直接删除来源标记。未知的其他备用数据流及超大来源标记仍会拒绝处理并保留原文件。来源标记的归档不再限制文件扩展名。
 
 挂载视图不模拟 NTFS 备用流，归档的标记不会自动变成挂载文件的下载警告；归档按首次转换时的路径和内容哈希保留，不随以后重命名/编辑更新。需要恢复记录时，先安全锁定，在程序目录运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\Export-DownloadOrigins.ps1 -Folder "D:\Documents\Private" -Destination "D:\OriginExport"`，输入密码，导出到尚不存在的外部目录。JSON 的 `Data` 为原始流字节的 Base64；恢复到具体文件前应核对记录的 SHA-256。导出记录为明文，可能包含下载网址，完整备份保险箱则仍应复制整个 `.folderlock` 存储目录。
 
@@ -99,7 +105,7 @@ powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\FolderLock.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-App.ps1
 ```
 
-输出 `dist\FolderLock.exe`、`dist\rclone.exe`、引擎说明和 `packages\FolderLock-2.4.2-Windows.zip`。EXE 需分发完整 ZIP。WinFsp MSI 会核验官方 NAVIMATICS LLC 签名，缺少挂载组件时界面会阻止开始加密。
+输出 `dist\FolderLock.exe`、`dist\rclone.exe`、引擎说明和 `packages\FolderLock-2.4.4-Windows.zip`。EXE 需分发完整 ZIP。WinFsp MSI 会核验官方 NAVIMATICS LLC 签名，缺少挂载组件时界面会阻止开始加密。
 
 测试只操作仓库内随机临时目录：
 

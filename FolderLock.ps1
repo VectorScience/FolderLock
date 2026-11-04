@@ -30,6 +30,19 @@ function Read-Password([string]$title, [bool]$confirm = $false) {
     $cancel = New-Object System.Windows.Forms.Button
     $cancel.Text = '取消'; $cancel.DialogResult = 'Cancel'; $cancel.SetBounds(286, $ok.Top, 85, 30); $dialog.Controls.Add($cancel)
     $dialog.AcceptButton = $ok; $dialog.CancelButton = $cancel
+    if ($confirm) {
+        # Let the first field receive Enter instead of invoking the submit button.
+        $first.Add_Enter(({$dialog.AcceptButton = $null}).GetNewClosure())
+        $first.Add_Leave(({$dialog.AcceptButton = $ok}).GetNewClosure())
+        $first.Add_KeyDown(({
+            param($sender, $event)
+            if ($event.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
+                $event.SuppressKeyPress = $true; $event.Handled = $true
+                [void]$again.Focus()
+            }
+        }).GetNewClosure())
+        $dialog.AcceptButton = $null
+    }
     $ok.Add_Click(({
         if ($first.Text.Length -lt 8) { Show-Error '密码至少需要 8 个字符。'; return }
         if ($confirm -and $first.Text -cne $again.Text) { Show-Error '两次输入的密码不一致。'; return }
@@ -126,7 +139,7 @@ $script:downloadUnlockProtocol=Join-Path $PSScriptRoot 'download-unlock-v1.pid'
 [IO.File]::WriteAllText($script:downloadUnlockProtocol,[string]$PID)
 $script:mounts = @{}; $script:job = $null; $script:pending = $null; $script:engine = $null
 $script:lockWork = $null; $script:closeRequested = $false
-$script:openWork = $null
+$script:openWork = $null; $script:pendingPrivatePlayback = $false
 $script:historyFile = Join-Path $env:LOCALAPPDATA 'FolderLock\vaults.json'
 $script:paths = @()
 if (Test-Path -LiteralPath $script:historyFile) {
@@ -168,7 +181,7 @@ $form = New-Object System.Windows.Forms.Form
 $iconFile=Join-Path $PSScriptRoot 'FolderLock.ico'
 if(-not(Test-Path -LiteralPath $iconFile)){$iconFile=Join-Path $PSScriptRoot 'build\FolderLock.ico'}
 if(Test-Path -LiteralPath $iconFile){$form.Icon=[Drawing.Icon]::new($iconFile,32,32)}
-$form.Text = 'FolderLock 2.4.2 · 文件夹加密'; $form.ClientSize = New-Object System.Drawing.Size(870, 570)
+$form.Text = 'FolderLock 2.4.4 · 文件夹加密'; $form.ClientSize = New-Object System.Drawing.Size(870, 570)
 $form.MinimumSize = $form.Size; $form.StartPosition = 'CenterScreen'; $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
 $label = New-Object System.Windows.Forms.Label
 $label.Text = '文件夹路径'; $label.SetBounds(20, 18, 130, 24); $form.Controls.Add($label)
@@ -221,12 +234,286 @@ $drive = New-Object System.Windows.Forms.ComboBox
 $drive.DropDownStyle = 'DropDownList'; $drive.SetBounds(230, 337, 66, 28)
 [void]$drive.Items.Add('原路径')
 foreach ($letter in 90..68) { [void]$drive.Items.Add(([char]$letter).ToString() + ':') }; $drive.SelectedIndex = 0; $form.Controls.Add($drive)
-$unlock = Button '解锁并打开（可读写）' 310 334 190 {
+function Show-PrivatePlayer([FolderLock.Mount]$mount) {
+    if ($script:privatePlayer -and -not $script:privatePlayer.IsDisposed) {
+        if ($script:privatePlayer.Tag -eq $mount) {
+            $script:privatePlayer.WindowState = 'Normal'
+            [void]$script:privatePlayer.Activate()
+            return
+        }
+        $script:privatePlayer.Close()
+    }
+
+    Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,WindowsFormsIntegration
+    $window = New-Object System.Windows.Forms.Form
+    $window.Text = 'FolderLock · 私密播放'
+    $window.Tag = $mount
+    $window.StartPosition = 'CenterParent'
+    $window.ClientSize = [Drawing.Size]::new(880, 520)
+    $window.MinimumSize = $window.Size
+    $window.Font = $form.Font
+
+    $root = [IO.DirectoryInfo]::new($mount.Drive + '\')
+    $state = @{ Directory = $root; Ready = $false; UpdatingSeek = $false; FullScreen = $false }
+    $formats = @('.mp4', '.m4v', '.mov', '.wmv', '.avi', '.mpg', '.mpeg', '.mkv', '.webm', '.ts', '.m2ts')
+    $files = New-Object System.Windows.Forms.ListBox
+    $files.AccessibleName = '文件夹和视频'
+    $files.DisplayMember = 'Name'
+    $files.HorizontalScrollbar = $true
+    $files.SetBounds(12, 52, 238, 412)
+    $files.Anchor = 'Top, Bottom, Left'
+    $window.Controls.Add($files)
+
+    $up = New-Object System.Windows.Forms.Button
+    $up.Text = '上一级'
+    $up.SetBounds(12, 12, 86, 30)
+    $window.Controls.Add($up)
+    $open = New-Object System.Windows.Forms.Button
+    $open.Text = '打开选中项'
+    $open.SetBounds(108, 12, 142, 30)
+    $window.Controls.Add($open)
+
+    $notice = New-Object System.Windows.Forms.Label
+    $notice.SetBounds(12, 476, 856, 20)
+    $notice.Anchor = 'Bottom, Left, Right'
+    $window.Controls.Add($notice)
+    $showDirectory = {
+        param([IO.DirectoryInfo]$directory)
+        try {
+            $entries = @($directory.GetFileSystemInfos() | Where-Object {
+                -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+                ($_ -is [IO.DirectoryInfo] -or $formats -contains $_.Extension)
+            } | Sort-Object @{ Expression = { $_ -is [IO.FileInfo] } }, Name)
+            $files.Items.Clear()
+            if ($entries.Count) { $files.Items.AddRange($entries); $files.SelectedIndex = 0 }
+            $state.Directory = $directory
+            $up.Enabled = $directory.FullName.TrimEnd('\') -ne $root.FullName.TrimEnd('\')
+            $open.Enabled = $entries.Count -gt 0
+            $notice.Text = if ($entries.Count) { '选择文件夹或视频，按 Enter 或双击打开。' } else { '此文件夹没有可选择的视频或子文件夹。' }
+        } catch { $notice.Text = '无法读取此文件夹。请确认目录仍处于解锁状态。' }
+    }.GetNewClosure()
+    $up.Add_Click({ & $showDirectory $state.Directory.Parent }.GetNewClosure())
+
+    $media = New-Object System.Windows.Controls.MediaElement
+    $media.LoadedBehavior = 'Manual'
+    $media.UnloadedBehavior = 'Close'
+    $media.Stretch = 'Uniform'
+    $hostControl = New-Object System.Windows.Forms.Integration.ElementHost
+    $hostControl.BackColor = [Drawing.Color]::Black
+    $hostControl.TabStop = $false
+    $hostControl.SetBounds(262, 12, 606, 410)
+    $hostControl.Anchor = 'Top, Bottom, Left, Right'
+    $hostControl.Child = $media
+    $window.Controls.Add($hostControl)
+
+    $play = New-Object System.Windows.Forms.Button
+    $play.Text = '播放'
+    $play.Enabled = $false
+    $play.SetBounds(262, 432, 64, 30)
+    $play.Anchor = 'Bottom, Left'
+    $window.Controls.Add($play)
+    $pause = New-Object System.Windows.Forms.Button
+    $pause.Text = '暂停'
+    $pause.Enabled = $false
+    $pause.SetBounds(332, 432, 64, 30)
+    $pause.Anchor = 'Bottom, Left'
+    $window.Controls.Add($pause)
+    $rates = @(0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
+    $speed = New-Object System.Windows.Forms.ComboBox
+    $speed.AccessibleName = '播放速度'
+    $speed.DropDownStyle = 'DropDownList'
+    $speed.SetBounds(402, 435, 78, 26)
+    $speed.Anchor = 'Bottom, Left'
+    $speed.Items.AddRange(@('0.25×', '0.5×', '0.75×', '1×', '1.25×', '1.5×', '2×'))
+    $speed.SelectedIndex = 3
+    $speed.Enabled = $false
+    $window.Controls.Add($speed)
+
+    $fullScreen = New-Object System.Windows.Forms.Button
+    $fullScreen.Text = '全屏'
+    $fullScreen.SetBounds(486, 432, 64, 30)
+    $fullScreen.Anchor = 'Bottom, Left'
+    $window.Controls.Add($fullScreen)
+
+    $seek = New-Object System.Windows.Controls.Slider
+    [System.Windows.Automation.AutomationProperties]::SetName($seek, '播放进度')
+    $seek.IsMoveToPointEnabled = $true
+    $seek.Maximum = 1
+    $seek.IsEnabled = $false
+    $seekHost = New-Object System.Windows.Forms.Integration.ElementHost
+    $seekHost.SetBounds(560, 438, 308, 22)
+    $seekHost.Anchor = 'Bottom, Left, Right'
+    $seekHost.Child = $seek
+    $window.Controls.Add($seekHost)
+
+    $keyHint = New-Object System.Windows.Forms.Label
+    $keyHint.Text = '← / → 跳转 5 秒    Ctrl + ← / → 跳转 30 秒    F11 全屏    Esc 退出全屏'
+    $keyHint.SetBounds(262, 496, 606, 20)
+    $keyHint.Anchor = 'Bottom, Left, Right'
+    $window.Controls.Add($keyHint)
+
+    $toggleFullScreen = {
+        $window.SuspendLayout()
+        try {
+            if ($state.FullScreen) {
+                $window.FormBorderStyle = $state.WindowBorder
+                $window.MinimumSize = $state.WindowMinimum
+                $window.Bounds = $state.WindowBounds
+                $window.WindowState = $state.WindowMode
+                $hostControl.Dock = 'None'
+                $hostControl.SetBounds(262, 12, $window.ClientSize.Width - 274, $window.ClientSize.Height - 110)
+                $hostControl.Anchor = 'Top, Bottom, Left, Right'
+                foreach ($control in $window.Controls) { $control.Visible = $true }
+                $state.FullScreen = $false
+                [void]$fullScreen.Focus()
+            } else {
+                $state.WindowMode = $window.WindowState
+                $state.WindowBounds = if ($window.WindowState -eq 'Normal') { $window.Bounds } else { $window.RestoreBounds }
+                $state.WindowBorder = $window.FormBorderStyle
+                $state.WindowMinimum = $window.MinimumSize
+                $screenBounds = [System.Windows.Forms.Screen]::FromControl($window).Bounds
+                $window.ActiveControl = $null
+                foreach ($control in $window.Controls) {
+                    if ($control -ne $hostControl) { $control.Visible = $false }
+                }
+                $window.WindowState = 'Normal'
+                $window.MinimumSize = [Drawing.Size]::Empty
+                $window.FormBorderStyle = 'None'
+                $window.Bounds = $screenBounds
+                $hostControl.Dock = 'Fill'
+                $state.FullScreen = $true
+            }
+        } finally { $window.ResumeLayout($true) }
+    }.GetNewClosure()
+    $fullScreen.Add_Click($toggleFullScreen)
+    $media.Add_MouseLeftButtonDown({
+        param($sender, $eventArgs)
+        if ($eventArgs.ClickCount -eq 2) { & $toggleFullScreen; $eventArgs.Handled = $true }
+    }.GetNewClosure())
+
+    $playbackKey = {
+        param([string]$key, [bool]$controlHeld)
+        if ($key -eq 'F11' -or ($key -eq 'Escape' -and $state.FullScreen)) {
+            & $toggleFullScreen
+            return $true
+        }
+        if (-not $seek.IsEnabled -or $speed.DroppedDown -or $key -notin @('Left', 'Right')) { return $false }
+        $seconds = if ($controlHeld) { 30 } else { 5 }
+        if ($key -eq 'Left') { $seconds = -$seconds }
+        $duration = $media.NaturalDuration.TimeSpan.TotalSeconds
+        $seek.Value = [Math]::Max(0.0, [Math]::Min(1.0, ($media.Position.TotalSeconds + $seconds) / $duration))
+        return $true
+    }.GetNewClosure()
+    $window.KeyPreview = $true
+    $window.Add_KeyDown({
+        param($sender, $eventArgs)
+        if (& $playbackKey $eventArgs.KeyCode.ToString() $eventArgs.Control) { $eventArgs.SuppressKeyPress = $true }
+    }.GetNewClosure())
+    $previewArrows = {
+        param($sender, $eventArgs)
+        if ($eventArgs.KeyCode -in @('Left', 'Right')) { $eventArgs.IsInputKey = $true }
+    }
+    foreach ($control in @($window, $files, $up, $open, $play, $pause, $speed, $fullScreen)) {
+        $control.Add_PreviewKeyDown($previewArrows)
+    }
+    $seek.Add_PreviewKeyDown({
+        param($sender, $eventArgs)
+        $controlHeld = [bool]([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)
+        if (& $playbackKey $eventArgs.Key.ToString() $controlHeld) { $eventArgs.Handled = $true }
+    }.GetNewClosure())
+
+    $openSelection = {
+        $entry = $files.SelectedItem
+        if ($entry -is [IO.DirectoryInfo]) { & $showDirectory $entry }
+        elseif ($entry -is [IO.FileInfo]) {
+            $state.Ready = $false
+            $play.Enabled = $pause.Enabled = $speed.Enabled = $seek.IsEnabled = $false
+            $seek.Value = 0
+            try {
+                $media.Close()
+                $media.Source = $null
+                $media.Source = [Uri]::new($entry.FullName)
+                $notice.Text = '正在打开视频…'
+                $media.Play()
+            } catch { $notice.Text = '无法播放此视频。请确认文件可读且系统支持其编码。' }
+        }
+    }.GetNewClosure()
+    $open.Add_Click($openSelection)
+    $files.Add_DoubleClick($openSelection)
+    $files.Add_KeyDown({
+        param($sender, $eventArgs)
+        if ($eventArgs.KeyCode -eq 'Enter') {
+            $eventArgs.SuppressKeyPress = $true
+            & $openSelection
+        }
+    }.GetNewClosure())
+    $play.Add_Click({ $media.Play() }.GetNewClosure())
+    $pause.Add_Click({ $media.Pause() }.GetNewClosure())
+    $seek.Add_ValueChanged({
+        if ($seek.IsEnabled -and -not $state.UpdatingSeek) {
+            $media.Position = [TimeSpan]::FromTicks([long]($media.NaturalDuration.TimeSpan.Ticks * $seek.Value))
+        }
+    }.GetNewClosure())
+    $speed.Add_SelectedIndexChanged({
+        if ($state.Ready) { $media.SpeedRatio = $rates[$speed.SelectedIndex] }
+    }.GetNewClosure())
+    $media.Add_MediaOpened({
+        $state.Ready = $true
+        $media.SpeedRatio = $rates[$speed.SelectedIndex]
+        $play.Enabled = $pause.Enabled = $speed.Enabled = $true
+        $seek.IsEnabled = $media.NaturalDuration.HasTimeSpan -and $media.NaturalDuration.TimeSpan.Ticks -gt 0
+        $notice.Text = '正在私密播放'
+    }.GetNewClosure())
+    $media.Add_MediaEnded({
+        $media.Stop()
+        $seek.Value = 0
+        $notice.Text = '播放结束'
+    }.GetNewClosure())
+    $media.Add_MediaFailed({
+        $state.Ready = $false
+        $play.Enabled = $pause.Enabled = $speed.Enabled = $seek.IsEnabled = $false
+        $seek.Value = 0
+        $notice.Text = '无法播放此视频。请确认文件可读且系统支持其编码。'
+    }.GetNewClosure())
+
+    $positionTimer = New-Object System.Windows.Forms.Timer
+    $positionTimer.Interval = 300
+    $positionTimer.Add_Tick({
+        if ($seek.IsEnabled -and -not $seek.IsMouseCaptureWithin) {
+            $position = $media.Position.Ticks / $media.NaturalDuration.TimeSpan.Ticks
+            $state.UpdatingSeek = $true
+            try { $seek.Value = [Math]::Max(0.0, [Math]::Min(1.0, $position)) }
+            finally { $state.UpdatingSeek = $false }
+        }
+    }.GetNewClosure())
+    $window.Add_FormClosed({
+        $positionTimer.Dispose()
+        $media.Close()
+        $media.Source = $null
+    }.GetNewClosure())
+    try {
+        & $showDirectory $root
+        $window.Show($form)
+        $script:privatePlayer = $window
+        $positionTimer.Start()
+        [void]$files.Focus()
+    } catch {
+        $positionTimer.Dispose()
+        $window.Dispose()
+        throw
+    }
+}
+function Complete-MountOpen([string]$root, [bool]$privatePlayback) {
+    if ($script:downloadUnlockRequest) { Complete-DownloadUnlock 'ready' }
+    elseif ($privatePlayback) { Show-PrivatePlayer $script:mounts[$root] }
+    else { Start-Process explorer.exe -ArgumentList ($script:mounts[$root].Drive + '\') }
+}
+function Start-Unlock([switch]$PrivatePlayback) {
     $script:prompting=$true
     try {
         $root = Current-Path
         if ($script:mounts.ContainsKey($root)) {
-            if($script:downloadUnlockRequest){Complete-DownloadUnlock 'ready'}else{Start-Process explorer.exe -ArgumentList ($script:mounts[$root].Drive + '\')}
+            Complete-MountOpen $root $PrivatePlayback.IsPresent
             return
         }
         if (-not (Test-WinFsp)) { throw '未安装 WinFsp，请点击“准备挂载组件”。' }
@@ -236,9 +523,12 @@ $unlock = Button '解锁并打开（可读写）' 310 334 190 {
         if($drive.SelectedItem -eq '原路径') {$script:openWork=(Get-Engine).BeginOpenOriginal($root,$password,$LauncherPath)}
         else {$script:openWork = (Get-Engine).BeginOpen($root, $password, [string]$drive.SelectedItem)}
         $script:pendingRoot = $root; $script:pendingAt = Get-Date; $password = $null
+        $script:pendingPrivatePlayback = $PrivatePlayback.IsPresent
         $status.Text = '正在挂载…'; Set-Busy $true
     } catch { Complete-DownloadUnlock 'error' $_.Exception.Message; Show-Error $_.Exception.Message } finally {$script:prompting=$false}
 }
+$unlock = Button '解锁并打开（可读写）' 310 334 190 { Start-Unlock }
+$privatePlayButton = Button '私密播放…' 732 516 118 { Start-Unlock -PrivatePlayback }
 function Start-DownloadUnlock([string]$file) {
     $request=Read-DownloadUnlockRequest $file
     $script:downloadUnlockRequest=[IO.Path]::GetFullPath($file)
@@ -248,6 +538,7 @@ function Start-DownloadUnlock([string]$file) {
 }
 function Lock-All {
     if ($script:lockWork -or $script:mounts.Count -eq 0) { return }
+    if ($script:privatePlayer -and -not $script:privatePlayer.IsDisposed) { $script:privatePlayer.Close() }
     $script:lockWork = [FolderLock.Mount]::BeginLockAll([FolderLock.Mount[]]@($script:mounts.Values))
     Set-Busy $true; $status.Text = '等待文件关闭并将修改加密保存，完成前请勿强制退出。'
 }
@@ -291,10 +582,10 @@ $import = Button '导入已有密文…' 360 516 160 {
         $status.Text='正在验证密码并重建本机入口…';Set-Busy $true
     } catch {Show-Error $_.Exception.Message} finally {$script:prompting=$false}
 }
-$contextMenu = Button '安装 / 更新右键菜单' 540 516 310 { Enable-ContextMenu; }
+$contextMenu = Button '安装 / 更新右键菜单' 540 516 176 { Enable-ContextMenu; }
 function Set-Busy([bool]$busy) {
     $busy = $busy -or $null -ne $script:job -or $null -ne $script:lockWork -or $null -ne $script:pending -or $null -ne $script:openWork
-    foreach ($control in @($encrypt, $unlock, $browse, $pathBox, $drive, $setup, $legacy, $import, $list)) { $control.Enabled = -not $busy }
+    foreach ($control in @($encrypt, $unlock, $browse, $pathBox, $drive, $setup, $legacy, $import, $list, $privatePlayButton)) { $control.Enabled = -not $busy }
     $cancel.Enabled = $busy -and ($null -ne $script:job -or $null -ne $script:lockWork); $progress.Style = $(if ($busy) { 'Marquee' } else { 'Blocks' })
 }
 $timer = New-Object System.Windows.Forms.Timer; $timer.Interval = 250
@@ -313,18 +604,19 @@ $timer.Add_Tick({
             $status.Text = $script:openWork.Message
             if ($script:openWork.Done) {
                 $openError = $script:openWork.Error; $script:pending = $script:openWork.OpenedMount; $script:openWork = $null; $script:pendingAt = Get-Date
-                if ($openError) { Set-Busy $false; Refresh-List; $status.Text = '解锁未完成；原目录及恢复缓存已保留。'; throw $openError }
+                if ($openError) { $script:pendingPrivatePlayback = $false; Set-Busy $false; Refresh-List; $status.Text = '解锁未完成；原目录及恢复缓存已保留。'; throw $openError }
             }
         }
         if ($script:pending) {
-            if (-not $script:pending.Alive) { $failure = $script:pending.Failure; $script:pending.Abort(); $script:pending = $null; Set-Busy $false; throw $failure }
+            if (-not $script:pending.Alive) { $failure = $script:pending.Failure; $script:pending.Abort(); $script:pending = $null; $script:pendingPrivatePlayback = $false; Set-Busy $false; throw $failure }
             if (Test-Path ($script:pending.Drive + '\')) {
                 $script:mounts[$script:pendingRoot] = $script:pending; $script:pending = $null
+                $playAfterUnlock = $script:pendingPrivatePlayback; $script:pendingPrivatePlayback = $false
                 Add-History $script:pendingRoot; Enable-EntryRecovery; Set-Busy $false; Refresh-List
-                if($script:downloadUnlockRequest){Complete-DownloadUnlock 'ready'}else{Start-Process explorer.exe -ArgumentList ($script:mounts[$script:pendingRoot].Drive + '\')}
+                Complete-MountOpen $script:pendingRoot $playAfterUnlock
                 $status.Text = '已解锁，可读写；使用“安全锁定”提交修改并清理写缓存。'
             } elseif (((Get-Date) - $script:pendingAt).TotalSeconds -gt 30) {
-                $script:pending.Abort(); $script:pending = $null; Set-Busy $false; throw '挂载超时，请检查 WinFsp 和盘符。'
+                $script:pending.Abort(); $script:pending = $null; $script:pendingPrivatePlayback = $false; Set-Busy $false; throw '挂载超时，请检查 WinFsp 和盘符。'
             }
         }
         if ($script:lockWork) {
@@ -340,6 +632,7 @@ $timer.Add_Tick({
                 else { $status.Text = '已锁定：修改已加密保存，临时写缓存已清理。'; if ($script:closeRequested) { $form.Close() } }
             }
         } else {
+            if ($script:privatePlayer -and -not $script:privatePlayer.IsDisposed -and -not $script:privatePlayer.Tag.Alive) { $script:privatePlayer.Close() }
             foreach ($root in @($script:mounts.Keys)) {
                 if (-not $script:mounts[$root].Alive) { $script:mounts[$root].Abort(); $script:mounts.Remove($root); Refresh-List; $status.Text = '挂载异常退出：写缓存可能尚未提交，请重新解锁恢复。' }
             }
@@ -379,6 +672,7 @@ try {
     Complete-DownloadUnlock 'cancelled' 'FolderLock 已关闭；下载数据保留。'
     if([IO.File]::Exists($script:downloadUnlockProtocol) -and [IO.File]::ReadAllText($script:downloadUnlockProtocol) -eq [string]$PID){[IO.File]::Delete($script:downloadUnlockProtocol)}
     $timer.Stop(); $timer.Dispose(); Unregister-Event -SourceIdentifier FolderLock2.Session -ErrorAction SilentlyContinue
+    if ($script:privatePlayer -and -not $script:privatePlayer.IsDisposed) { $script:privatePlayer.Close() }
     if ($script:pending) { $script:pending.Abort() }
     foreach ($mount in @($script:mounts.Values)) { $mount.Abort() }
     $form.Dispose()
