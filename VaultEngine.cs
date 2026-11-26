@@ -40,6 +40,70 @@ namespace FolderLock {
             });
         }
     }
+    public sealed class PrivateMediaLibrary {
+        static readonly HashSet<string> Formats = new HashSet<string>(
+            new[] { ".mp4", ".m4v", ".mov", ".wmv", ".avi", ".mpg", ".mpeg", ".mkv", ".webm", ".ts", ".m2ts" },
+            StringComparer.OrdinalIgnoreCase);
+
+        public sealed class Index {
+            public readonly List<FileSystemInfo> Entries = new List<FileSystemInfo>();
+            public int SkippedDirectories { get; internal set; }
+        }
+
+        public static Index Browse(DirectoryInfo root) { return Scan(root, false, CancellationToken.None); }
+        public static Task<Index> ScanAsync(DirectoryInfo root, CancellationToken cancellation) {
+            return Task.Run(() => Scan(root, true, cancellation), cancellation);
+        }
+
+        static Index Scan(DirectoryInfo root, bool recursive, CancellationToken cancellation) {
+            var result = new Index();
+            var pending = new Stack<DirectoryInfo>();
+            pending.Push(root);
+            while (pending.Count > 0) {
+                cancellation.ThrowIfCancellationRequested();
+                var directory = pending.Pop();
+                try {
+                    if (directory != root && (directory.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    foreach (var entry in directory.EnumerateFileSystemInfos()) {
+                        cancellation.ThrowIfCancellationRequested();
+                        if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        var child = entry as DirectoryInfo;
+                        if (child != null && recursive) pending.Push(child);
+                        else if (child != null || Formats.Contains(entry.Extension)) result.Entries.Add(entry);
+                    }
+                } catch (IOException) {
+                    if (directory == root) throw;
+                    result.SkippedDirectories++;
+                } catch (UnauthorizedAccessException) {
+                    if (directory == root) throw;
+                    result.SkippedDirectories++;
+                }
+            }
+            return result;
+        }
+
+        public static string RelativePath(DirectoryInfo root, FileSystemInfo entry) {
+            string prefix = root.FullName.TrimEnd('\\') + "\\";
+            if (!entry.FullName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("项目不在当前保险库内。");
+            return entry.FullName.Substring(prefix.Length);
+        }
+
+        public static FileSystemInfo[] Filter(Index index, DirectoryInfo root, IDictionary<string,string> notes, string query, bool newestFirst) {
+            query = query.Trim();
+            return index.Entries.Where(entry => {
+                if (query.Length == 0 || entry.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                string note;
+                return notes != null && notes.TryGetValue(RelativePath(root, entry), out note) &&
+                    note.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+            }).OrderBy(entry => entry is FileInfo)
+                .ThenBy(entry => newestFirst ? -entry.LastWriteTimeUtc.Ticks : entry.LastWriteTimeUtc.Ticks)
+                .ThenBy(entry => entry.Name, StringComparer.CurrentCultureIgnoreCase)
+                .ThenBy(entry => entry.FullName, StringComparer.Ordinal)
+                .ToArray();
+        }
+    }
+
     // rclone owns the cryptographic format. No passwords or obscured passwords are persisted.
     public sealed class VaultEngine {
         public const string InternalName = ".folderlock";
@@ -565,6 +629,36 @@ namespace FolderLock {
                 Command(new[] {"copy", "flmeta:download-origins", target}, env, null);
             }
         }
+        const string MediaNotesName = "private-player-notes-v1.json";
+        string MediaNotesCipher(string root, string name, Dictionary<string,string> env) {
+            return Long(DataPath(root, Command(new[] { "backend", "encode", "flmeta:", name }, env, null), "keycheck"));
+        }
+        internal Dictionary<string,string> ReadMediaNotes(string root, Dictionary<string,string> env) {
+            try { File.GetAttributes(MediaNotesCipher(root, MediaNotesName, env)); }
+            catch (FileNotFoundException) { return new Dictionary<string,string>(StringComparer.Ordinal); }
+            var notes = Json.Deserialize<Dictionary<string,string>>(Command(new[] { "cat", "flmeta:" + MediaNotesName }, env, null));
+            if (notes == null || notes.Values.Any(note => note == null))
+                throw new IOException("无法读取视频备注：备注文件内容无效。");
+            return new Dictionary<string,string>(notes, StringComparer.Ordinal);
+        }
+        internal void WriteMediaNotes(string root, Dictionary<string,string> env, Dictionary<string,string> notes) {
+            string target = MediaNotesCipher(root, MediaNotesName, env);
+            string stagingName = MediaNotesName + ".pending";
+            string staging = MediaNotesCipher(root, stagingName, env);
+            string remote = "flmeta:" + stagingName;
+            byte[] bytes = Encoding.UTF8.GetBytes(Json.Serialize(notes));
+            try {
+                using (var source = new MemoryStream(bytes)) WriteEncryptedFile(source, remote, env);
+                byte[] hash;
+                using (var sha = SHA256.Create()) hash = sha.ComputeHash(bytes);
+                VerifyContent(remote, env, hash, bytes.Length);
+                using (var cipher = File.Open(staging, FileMode.Open, FileAccess.ReadWrite, FileShare.Read)) cipher.Flush(true);
+                if (File.Exists(target)) File.Replace(staging, target, null);
+                else File.Move(staging, target);
+            } finally {
+                try { File.Delete(staging); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
         static FileStream OpenSource(string path) {
             SafeFileHandle handle = CreateFile(Long(path), 0x80010000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
             if (handle.IsInvalid) { handle.Dispose(); throw new Win32Exception(Marshal.GetLastWin32Error(), "文件被占用、只读或无删除权限：" + path); }
@@ -873,6 +967,14 @@ namespace FolderLock {
         public bool Closed { get { return disposed != 0; } }
         public bool Alive { get { return !Closed && !process.HasExited; } }
         public string Failure { get { return !Closed && process.HasExited ? errors.Result : ""; } }
+        public Dictionary<string,string> ReadMediaNotes() {
+            if (!Alive || !Attached) throw new IOException("保险库已断开，请重新解锁。");
+            return engine.ReadMediaNotes(root, environment);
+        }
+        public void WriteMediaNotes(Dictionary<string,string> notes) {
+            if (!Alive || !Attached) throw new IOException("保险库已断开，请重新解锁。");
+            engine.WriteMediaNotes(root, environment, notes);
+        }
         internal Mount(VaultEngine e, Process p, FileStream g, string r, Dictionary<string,string> env, string drive, int port, string secret, string cachePath, string point) {
             engine = e; root = r; environment = env; cache = cachePath;
             mountPoint = point;

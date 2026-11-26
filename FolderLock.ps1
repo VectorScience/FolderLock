@@ -246,54 +246,301 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
 
     Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,WindowsFormsIntegration
     $window = New-Object System.Windows.Forms.Form
-    $window.Text = 'FolderLock · 私密播放'
+    $window.Text = 'FolderLock · 私密播放器'
     $window.Tag = $mount
     $window.StartPosition = 'CenterParent'
-    $window.ClientSize = [Drawing.Size]::new(880, 520)
-    $window.MinimumSize = $window.Size
+    $window.ClientSize = [Drawing.Size]::new(1120, 680)
+    $window.MinimumSize = [Drawing.Size]::new(930, 560)
     $window.Font = $form.Font
+    if ($form.Icon) { $window.Icon = $form.Icon }
 
-    $root = [IO.DirectoryInfo]::new($mount.Drive + '\')
-    $state = @{ Directory = $root; Ready = $false; UpdatingSeek = $false; FullScreen = $false }
-    $formats = @('.mp4', '.m4v', '.mov', '.wmv', '.avi', '.mpg', '.mpeg', '.mkv', '.webm', '.ts', '.m2ts')
-    $files = New-Object System.Windows.Forms.ListBox
-    $files.AccessibleName = '文件夹和视频'
-    $files.DisplayMember = 'Name'
-    $files.HorizontalScrollbar = $true
-    $files.SetBounds(12, 52, 238, 412)
-    $files.Anchor = 'Top, Bottom, Left'
-    $window.Controls.Add($files)
+    $root = [IO.DirectoryInfo]::new($mount.Drive.TrimEnd('\') + '\')
+    $state = @{
+        Directory = $root; Browse = $null; Index = $null; Scan = $null; Cancellation = $null
+        Ready = $false; UpdatingSeek = $false; FullScreen = $false; Notes = $null
+    }
+    $loadNotes = {
+        try { $state.Notes = $mount.ReadMediaNotes(); $state.NotesError = $null }
+        catch { $state.Notes = $null; $state.NotesError = $_.Exception.GetBaseException().Message }
+    }.GetNewClosure()
+    & $loadNotes
+
+    $libraryTitle = New-Object System.Windows.Forms.Label
+    $libraryTitle.Text = '搜索文件名或备注（Ctrl+F）'
+    $libraryTitle.SetBounds(16, 15, 356, 22)
+    $window.Controls.Add($libraryTitle)
+    $search = New-Object System.Windows.Forms.TextBox
+    $search.AccessibleName = '搜索整个保险库的文件名或备注'
+    $search.SetBounds(16, 43, 278, 27)
+    $window.Controls.Add($search)
+    $clearSearch = New-Object System.Windows.Forms.Button
+    $clearSearch.Text = '清除'
+    $clearSearch.SetBounds(302, 40, 70, 30)
+    $window.Controls.Add($clearSearch)
 
     $up = New-Object System.Windows.Forms.Button
     $up.Text = '上一级'
-    $up.SetBounds(12, 12, 86, 30)
+    $up.SetBounds(16, 80, 74, 30)
     $window.Controls.Add($up)
-    $open = New-Object System.Windows.Forms.Button
-    $open.Text = '打开选中项'
-    $open.SetBounds(108, 12, 142, 30)
-    $window.Controls.Add($open)
+    $refresh = New-Object System.Windows.Forms.Button
+    $refresh.Text = '刷新'
+    $refresh.SetBounds(98, 80, 68, 30)
+    $window.Controls.Add($refresh)
+    $sort = New-Object System.Windows.Forms.ComboBox
+    $sort.AccessibleName = '按最后修改时间排序'
+    $sort.DropDownStyle = 'DropDownList'
+    $sort.Items.AddRange(@('修改时间 · 最新优先', '修改时间 · 最早优先'))
+    $sort.SelectedIndex = 0
+    $sort.SetBounds(174, 82, 198, 28)
+    $window.Controls.Add($sort)
 
-    $notice = New-Object System.Windows.Forms.Label
-    $notice.SetBounds(12, 476, 856, 20)
-    $notice.Anchor = 'Bottom, Left, Right'
-    $window.Controls.Add($notice)
+    $libraryTips = New-Object System.Windows.Forms.ToolTip
+    $libraryStatus = New-Object System.Windows.Forms.Label
+    $libraryStatus.AccessibleName = '媒体列表状态'
+    $libraryStatus.AutoEllipsis = $true
+    $libraryStatus.UseMnemonic = $false
+    $libraryStatus.SetBounds(16, 121, 356, 21)
+    $window.Controls.Add($libraryStatus)
+
+    $files = New-Object System.Windows.Forms.ListView
+    $files.AccessibleName = '媒体列表'
+    $files.View = 'Details'
+    $files.HeaderStyle = 'Nonclickable'
+    $files.FullRowSelect = $true
+    $files.HideSelection = $false
+    $files.MultiSelect = $false
+    $files.ShowItemToolTips = $true
+    [void]$files.Columns.Add('名称', 206)
+    [void]$files.Columns.Add('修改时间', 128)
+    $files.SetBounds(16, 148, 356, 367)
+    $files.Anchor = 'Top, Bottom, Left'
+    $window.Controls.Add($files)
+
+    $open = New-Object System.Windows.Forms.Button
+    $open.SetBounds(16, 527, 112, 32)
+    $open.Anchor = 'Bottom, Left'
+    $window.Controls.Add($open)
+    $editNote = New-Object System.Windows.Forms.Button
+    $editNote.Name = 'EditMediaNote'
+    $editNote.SetBounds(136, 527, 104, 32)
+    $editNote.Anchor = 'Bottom, Left'
+    $window.Controls.Add($editNote)
+    $selection = New-Object System.Windows.Forms.Label
+    $selection.AccessibleName = '所选项目的位置'
+    $selection.AutoEllipsis = $true
+    $selection.UseMnemonic = $false
+    $selection.SetBounds(16, 568, 356, 21)
+    $selection.Anchor = 'Bottom, Left'
+    $window.Controls.Add($selection)
+    $notePreview = New-Object System.Windows.Forms.TextBox
+    $notePreview.AccessibleName = '所选视频的备注'
+    $notePreview.ReadOnly = $true
+    $notePreview.Multiline = $true
+    $notePreview.ScrollBars = 'Vertical'
+    $notePreview.SetBounds(16, 594, 356, 68)
+    $notePreview.Anchor = 'Bottom, Left'
+    $window.Controls.Add($notePreview)
+
+    $updateSelection = {
+        $entry = if ($files.SelectedItems.Count) { $files.SelectedItems[0].Tag }
+        $isVideo = $entry -is [IO.FileInfo]
+        $open.Enabled = $null -ne $entry
+        $open.Text = if ($isVideo) { '播放选中视频' } else { '打开文件夹' }
+        $editNote.Enabled = $isVideo -and $null -ne $state.Notes
+        $editNote.Text = '写备注'
+        $relative = if ($entry) { [FolderLock.PrivateMediaLibrary]::RelativePath($root, $entry) }
+        $selection.Text = if ($entry) { $relative } else { '未选择视频' }
+        $libraryTips.SetToolTip($selection, $selection.Text)
+        $notePreview.Text = if ($isVideo) {
+            if ($null -eq $state.Notes) { '无法读取备注。请刷新重试。' }
+            elseif ($state.Notes.ContainsKey($relative)) {
+                $editNote.Text = '编辑备注'
+                $state.Notes[$relative]
+            } else { '暂无备注' }
+        } else { '' }
+    }.GetNewClosure()
+    $files.Add_SelectedIndexChanged($updateSelection)
+
+    $renderLibrary = {
+        if ($files.SelectedItems.Count) { $preferredPath = $files.SelectedItems[0].Tag.FullName }
+        $query = $search.Text.Trim()
+        $index = if ($query) { $state.Index } else { $state.Browse }
+        $clearSearch.Enabled = $search.Text.Length -gt 0
+        $up.Enabled = -not $query -and $state.Directory.FullName -ine $root.FullName
+        $entries = if ($null -ne $index) {
+            [FolderLock.PrivateMediaLibrary]::Filter($index, $root, $state.Notes, $query, $sort.SelectedIndex -eq 0)
+        }
+        $files.BeginUpdate()
+        try {
+            $files.Items.Clear()
+            $selectedRow = $null
+            foreach ($entry in $entries) {
+                $name = if ($entry -is [IO.DirectoryInfo]) { '[' + $entry.Name + ']' } else { $entry.Name }
+                $row = [System.Windows.Forms.ListViewItem]::new($name)
+                $row.Tag = $entry
+                $row.ToolTipText = [FolderLock.PrivateMediaLibrary]::RelativePath($root, $entry)
+                [void]$row.SubItems.Add($entry.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))
+                [void]$files.Items.Add($row)
+                if ($entry.FullName -ceq $preferredPath) { $selectedRow = $row }
+            }
+            if (-not $selectedRow -and $files.Items.Count) { $selectedRow = $files.Items[0] }
+            if ($selectedRow) { $selectedRow.Selected = $selectedRow.Focused = $true; $selectedRow.EnsureVisible() }
+        } finally { $files.EndUpdate() }
+        & $updateSelection
+        $libraryStatus.Text = if ($query) {
+            if ($state.ScanError) { '无法搜索保险库。请刷新重试。' }
+            elseif ($null -eq $index) { '正在扫描整个保险库…' }
+            elseif (-not $files.Items.Count) { '没有匹配的视频。可换个关键词或清除搜索。' }
+            else { '整个保险库 · {0} 个匹配视频' -f $files.Items.Count }
+        } elseif ($state.BrowseError) { $state.BrowseError }
+        elseif (-not $files.Items.Count) { '此文件夹没有视频或子文件夹' }
+        else {
+            $location = if ($state.Directory.FullName -ieq $root.FullName) { '保险库根目录' } else { [FolderLock.PrivateMediaLibrary]::RelativePath($root, $state.Directory) }
+            '{0} 项 · {1}' -f $files.Items.Count, $location
+        }
+        if ($index -and $index.SkippedDirectories) { $libraryStatus.Text += " · $($index.SkippedDirectories) 个文件夹无法读取" }
+        if ($state.NotesError) { $libraryStatus.Text = "备注不可用 · $($libraryStatus.Text)" }
+        $libraryStatus.AccessibleDescription = @($libraryStatus.Text, $state.NotesError, $state.ScanError, $state.BrowseDetails) -join ' '
+        $libraryTips.SetToolTip($libraryStatus, $libraryStatus.AccessibleDescription)
+    }.GetNewClosure()
     $showDirectory = {
         param([IO.DirectoryInfo]$directory)
+        if (-not $directory) { return }
         try {
-            $entries = @($directory.GetFileSystemInfos() | Where-Object {
-                -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
-                ($_ -is [IO.DirectoryInfo] -or $formats -contains $_.Extension)
-            } | Sort-Object @{ Expression = { $_ -is [IO.FileInfo] } }, Name)
-            $files.Items.Clear()
-            if ($entries.Count) { $files.Items.AddRange($entries); $files.SelectedIndex = 0 }
+            $state.Browse = [FolderLock.PrivateMediaLibrary]::Browse($directory)
             $state.Directory = $directory
-            $up.Enabled = $directory.FullName.TrimEnd('\') -ne $root.FullName.TrimEnd('\')
-            $open.Enabled = $entries.Count -gt 0
-            $notice.Text = if ($entries.Count) { '选择文件夹或视频，按 Enter 或双击打开。' } else { '此文件夹没有可选择的视频或子文件夹。' }
-        } catch { $notice.Text = '无法读取此文件夹。请确认目录仍处于解锁状态。' }
+            $state.BrowseError = $state.BrowseDetails = $null
+        } catch {
+            $state.BrowseDetails = $_.Exception.GetBaseException().Message
+            $state.BrowseError = '无法打开所选文件夹。'
+            if ($state.Directory.FullName -ieq $directory.FullName) {
+                $state.Browse = $null
+                $state.BrowseError = '无法读取此文件夹。请刷新重试。'
+            }
+        }
+        & $renderLibrary
     }.GetNewClosure()
     $up.Add_Click({ & $showDirectory $state.Directory.Parent }.GetNewClosure())
 
+    $scanTimer = New-Object System.Windows.Forms.Timer
+    $scanTimer.Interval = 120
+    $cancelScan = {
+        $scanTimer.Stop()
+        if ($state.Cancellation) {
+            $state.Cancellation.Cancel()
+            $state.Cancellation.Dispose()
+            $state.Cancellation = $null
+        }
+        $state.Scan = $null
+    }.GetNewClosure()
+    $scanTimer.Add_Tick({
+        if (-not $state.Scan.IsCompleted) { return }
+        try { $state.Index = $state.Scan.GetAwaiter().GetResult() }
+        catch { $state.ScanError = $_.Exception.GetBaseException().Message }
+        & $cancelScan
+        & $renderLibrary
+    }.GetNewClosure())
+    $updateSearch = {
+        if ($search.Text.Trim() -and -not $state.Index -and -not $state.Scan -and -not $state.ScanError) {
+            $state.Cancellation = New-Object System.Threading.CancellationTokenSource
+            $state.Scan = [FolderLock.PrivateMediaLibrary]::ScanAsync($root, $state.Cancellation.Token)
+            $scanTimer.Start()
+        }
+        & $renderLibrary
+    }.GetNewClosure()
+    $search.Add_TextChanged($updateSearch)
+    $clearSearch.Add_Click({ $search.Clear(); [void]$search.Focus() }.GetNewClosure())
+    $sort.Add_SelectedIndexChanged($renderLibrary)
+    $refresh.Add_Click({
+        & $cancelScan
+        $state.Index = $state.ScanError = $null
+        & $loadNotes
+        & $showDirectory $state.Directory
+        & $updateSearch
+    }.GetNewClosure())
+    $editNote.Add_Click({
+        if (-not $files.SelectedItems.Count -or $null -eq $state.Notes) { return }
+        $entry = $files.SelectedItems[0].Tag
+        if ($entry -isnot [IO.FileInfo]) { return }
+        $path = [FolderLock.PrivateMediaLibrary]::RelativePath($root, $entry)
+        $original = [string]$state.Notes[$path]
+        $dialog = New-Object System.Windows.Forms.Form
+        $dialog.Name = 'MediaNoteEditor'
+        $dialog.Text = '视频备注'
+        $dialog.StartPosition = 'CenterParent'
+        $dialog.ClientSize = [Drawing.Size]::new(520, 300)
+        $dialog.FormBorderStyle = 'FixedDialog'
+        $dialog.MaximizeBox = $dialog.MinimizeBox = $false
+        $dialog.Font = $window.Font
+        $caption = New-Object System.Windows.Forms.Label
+        $caption.Text = $entry.Name
+        $caption.UseMnemonic = $false
+        $caption.AutoEllipsis = $true
+        $caption.SetBounds(16, 12, 488, 25)
+        $dialog.Controls.Add($caption)
+        $editor = New-Object System.Windows.Forms.TextBox
+        $editor.AccessibleName = '视频备注正文'
+        $editor.Multiline = $true
+        $editor.AcceptsReturn = $true
+        $editor.ScrollBars = 'Vertical'
+        $editor.MaxLength = 4000
+        $editor.Text = $original
+        $editor.SetBounds(16, 42, 488, 184)
+        $dialog.Controls.Add($editor)
+        $hint = New-Object System.Windows.Forms.Label
+        $hint.Text = '最多 4000 字符。留空并保存可清除备注。'
+        $hint.SetBounds(16, 232, 488, 22)
+        $dialog.Controls.Add($hint)
+        $save = New-Object System.Windows.Forms.Button
+        $save.Text = '保存'
+        $save.SetBounds(328, 258, 84, 30)
+        $dialog.Controls.Add($save)
+        $cancel = New-Object System.Windows.Forms.Button
+        $cancel.Text = '取消'
+        $cancel.DialogResult = 'Cancel'
+        $cancel.SetBounds(420, 258, 84, 30)
+        $dialog.Controls.Add($cancel)
+        $dialog.CancelButton = $cancel
+        $dialog.ActiveControl = $editor
+        $editor.SelectionStart = $editor.TextLength
+        $editorState = $state
+        $editorMount = $mount
+        $save.Add_Click({
+            $value = $editor.Text
+            if ([string]::IsNullOrWhiteSpace($value)) { $value = '' }
+            if ($value -cne $original) {
+                $notes = [Collections.Generic.Dictionary[string,string]]::new($editorState.Notes, [StringComparer]::Ordinal)
+                if ($value) { $notes[$path] = $value } else { [void]$notes.Remove($path) }
+                try { $editorMount.WriteMediaNotes($notes) }
+                catch {
+                    [void][System.Windows.Forms.MessageBox]::Show($dialog, "无法保存备注。$($_.Exception.GetBaseException().Message)", '视频备注', 'OK', 'Error')
+                    return
+                }
+                $editorState.Notes = $notes
+            }
+            $dialog.DialogResult = 'OK'
+        }.GetNewClosure())
+        try { if ($dialog.ShowDialog($window) -eq 'OK') { & $renderLibrary } }
+        finally { $dialog.Dispose() }
+    }.GetNewClosure())
+
+    $title = New-Object System.Windows.Forms.Label
+    $title.Text = '选择视频开始播放'
+    $title.AccessibleName = '正在播放的视频'
+    $title.AutoEllipsis = $true
+    $title.UseMnemonic = $false
+    $title.Font = [Drawing.Font]::new($window.Font.FontFamily, 14, [Drawing.FontStyle]::Bold)
+    $title.SetBounds(396, 15, 708, 32)
+    $title.Anchor = 'Top, Left, Right'
+    $window.Controls.Add($title)
+    $libraryTips.SetToolTip($title, $title.Text)
+    $notice = New-Object System.Windows.Forms.Label
+    $notice.Text = '双击视频或按 Enter 播放。'
+    $notice.AccessibleName = '播放状态'
+    $notice.AutoEllipsis = $true
+    $notice.SetBounds(396, 610, 708, 23)
+    $notice.Anchor = 'Bottom, Left, Right'
+    $window.Controls.Add($notice)
     $media = New-Object System.Windows.Controls.MediaElement
     $media.LoadedBehavior = 'Manual'
     $media.UnloadedBehavior = 'Close'
@@ -301,7 +548,7 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     $hostControl = New-Object System.Windows.Forms.Integration.ElementHost
     $hostControl.BackColor = [Drawing.Color]::Black
     $hostControl.TabStop = $false
-    $hostControl.SetBounds(262, 12, 606, 410)
+    $hostControl.SetBounds(396, 54, 708, 462)
     $hostControl.Anchor = 'Top, Bottom, Left, Right'
     $hostControl.Child = $media
     $window.Controls.Add($hostControl)
@@ -309,20 +556,20 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     $play = New-Object System.Windows.Forms.Button
     $play.Text = '播放'
     $play.Enabled = $false
-    $play.SetBounds(262, 432, 64, 30)
+    $play.SetBounds(396, 565, 72, 32)
     $play.Anchor = 'Bottom, Left'
     $window.Controls.Add($play)
     $pause = New-Object System.Windows.Forms.Button
     $pause.Text = '暂停'
     $pause.Enabled = $false
-    $pause.SetBounds(332, 432, 64, 30)
+    $pause.SetBounds(476, 565, 72, 32)
     $pause.Anchor = 'Bottom, Left'
     $window.Controls.Add($pause)
     $rates = @(0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
     $speed = New-Object System.Windows.Forms.ComboBox
     $speed.AccessibleName = '播放速度'
     $speed.DropDownStyle = 'DropDownList'
-    $speed.SetBounds(402, 435, 78, 26)
+    $speed.SetBounds(560, 568, 86, 28)
     $speed.Anchor = 'Bottom, Left'
     $speed.Items.AddRange(@('0.25×', '0.5×', '0.75×', '1×', '1.25×', '1.5×', '2×'))
     $speed.SelectedIndex = 3
@@ -331,8 +578,8 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
 
     $fullScreen = New-Object System.Windows.Forms.Button
     $fullScreen.Text = '全屏'
-    $fullScreen.SetBounds(486, 432, 64, 30)
-    $fullScreen.Anchor = 'Bottom, Left'
+    $fullScreen.SetBounds(1028, 565, 76, 32)
+    $fullScreen.Anchor = 'Bottom, Right'
     $window.Controls.Add($fullScreen)
 
     $seek = New-Object System.Windows.Controls.Slider
@@ -341,16 +588,53 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     $seek.Maximum = 1
     $seek.IsEnabled = $false
     $seekHost = New-Object System.Windows.Forms.Integration.ElementHost
-    $seekHost.SetBounds(560, 438, 308, 22)
+    $seekHost.SetBounds(396, 532, 563, 22)
     $seekHost.Anchor = 'Bottom, Left, Right'
     $seekHost.Child = $seek
     $window.Controls.Add($seekHost)
 
+    $time = New-Object System.Windows.Forms.Label
+    $time.AccessibleName = '播放时间和总时长'
+    $time.Text = '00:00 / 00:00'
+    $time.TextAlign = 'MiddleRight'
+    $time.SetBounds(965, 529, 139, 25)
+    $time.Anchor = 'Bottom, Right'
+    $window.Controls.Add($time)
+    $showTime = {
+        $time.Text = if ($state.Ready -and $media.NaturalDuration.HasTimeSpan) {
+            $duration = $media.NaturalDuration.TimeSpan
+            $format = if ($duration.TotalHours -ge 1) { 'h\:mm\:ss' } else { 'mm\:ss' }
+            '{0} / {1}' -f $media.Position.ToString($format), $duration.ToString($format)
+        } else { '00:00 / 00:00' }
+    }.GetNewClosure()
+
     $keyHint = New-Object System.Windows.Forms.Label
-    $keyHint.Text = '← / → 跳转 5 秒    Ctrl + ← / → 跳转 30 秒    F11 全屏    Esc 退出全屏'
-    $keyHint.SetBounds(262, 496, 606, 20)
+    $keyHint.Text = '← / → 跳转 5 秒    Ctrl + ← / → 跳转 30 秒    F11 切换全屏'
+    $keyHint.SetBounds(396, 641, 708, 21)
     $keyHint.Anchor = 'Bottom, Left, Right'
     $window.Controls.Add($keyHint)
+
+    if (-not [System.Windows.Forms.SystemInformation]::HighContrast) {
+        $background = [Drawing.Color]::FromArgb(23, 29, 39)
+        $surface = [Drawing.Color]::FromArgb(33, 43, 57)
+        $foreground = [Drawing.Color]::FromArgb(238, 244, 252)
+        $muted = [Drawing.Color]::FromArgb(179, 195, 215)
+        $window.BackColor = $background
+        $window.ForeColor = $foreground
+        foreach ($control in @($search, $sort, $files, $notePreview, $speed)) {
+            $control.BackColor = $surface
+            $control.ForeColor = $foreground
+        }
+        foreach ($control in @($selection, $libraryStatus, $keyHint, $time, $notice)) { $control.ForeColor = $muted }
+        foreach ($button in @($up, $refresh, $clearSearch, $open, $editNote, $play, $pause, $fullScreen)) {
+            $button.FlatStyle = 'Flat'
+            $button.BackColor = $surface
+            $button.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(115, 139, 168)
+            $button.FlatAppearance.MouseOverBackColor = [Drawing.Color]::FromArgb(56, 76, 101)
+        }
+        $open.BackColor = [Drawing.Color]::FromArgb(33, 85, 140)
+        $seekHost.BackColor = $background
+    }
 
     $toggleFullScreen = {
         $window.SuspendLayout()
@@ -361,7 +645,7 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
                 $window.Bounds = $state.WindowBounds
                 $window.WindowState = $state.WindowMode
                 $hostControl.Dock = 'None'
-                $hostControl.SetBounds(262, 12, $window.ClientSize.Width - 274, $window.ClientSize.Height - 110)
+                $hostControl.SetBounds(396, 54, $window.ClientSize.Width - 412, $window.ClientSize.Height - 218)
                 $hostControl.Anchor = 'Top, Bottom, Left, Right'
                 foreach ($control in $window.Controls) { $control.Visible = $true }
                 $state.FullScreen = $false
@@ -407,28 +691,51 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     $window.KeyPreview = $true
     $window.Add_KeyDown({
         param($sender, $eventArgs)
+        if ($eventArgs.Control -and $eventArgs.KeyCode -eq 'F') {
+            if ($state.FullScreen) { & $toggleFullScreen }
+            [void]$search.Focus()
+            $search.SelectAll()
+            $eventArgs.SuppressKeyPress = $true
+            return
+        }
+        if ($search.Focused -and $eventArgs.KeyCode -eq 'Escape' -and $search.TextLength) {
+            $search.Clear()
+            $eventArgs.SuppressKeyPress = $true
+            return
+        }
+        if ($eventArgs.KeyCode -in @('Left', 'Right') -and ($search.Focused -or $notePreview.Focused -or $sort.Focused)) { return }
         if (& $playbackKey $eventArgs.KeyCode.ToString() $eventArgs.Control) { $eventArgs.SuppressKeyPress = $true }
     }.GetNewClosure())
     $previewArrows = {
         param($sender, $eventArgs)
         if ($eventArgs.KeyCode -in @('Left', 'Right')) { $eventArgs.IsInputKey = $true }
     }
-    foreach ($control in @($window, $files, $up, $open, $play, $pause, $speed, $fullScreen)) {
+    foreach ($control in @($window, $files, $up, $open, $play, $pause, $speed, $fullScreen, $refresh, $clearSearch, $editNote)) {
         $control.Add_PreviewKeyDown($previewArrows)
     }
     $seek.Add_PreviewKeyDown({
         param($sender, $eventArgs)
         $controlHeld = [bool]([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)
+        if ($controlHeld -and $eventArgs.Key -eq 'F') {
+            [void]$search.Focus()
+            $search.SelectAll()
+            $eventArgs.Handled = $true
+            return
+        }
         if (& $playbackKey $eventArgs.Key.ToString() $controlHeld) { $eventArgs.Handled = $true }
     }.GetNewClosure())
 
     $openSelection = {
-        $entry = $files.SelectedItem
+        if (-not $files.SelectedItems.Count) { return }
+        $entry = $files.SelectedItems[0].Tag
         if ($entry -is [IO.DirectoryInfo]) { & $showDirectory $entry }
         elseif ($entry -is [IO.FileInfo]) {
             $state.Ready = $false
             $play.Enabled = $pause.Enabled = $speed.Enabled = $seek.IsEnabled = $false
             $seek.Value = 0
+            & $showTime
+            $title.Text = $entry.Name
+            $libraryTips.SetToolTip($title, $entry.Name)
             try {
                 $media.Close()
                 $media.Source = $null
@@ -439,14 +746,7 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
         }
     }.GetNewClosure()
     $open.Add_Click($openSelection)
-    $files.Add_DoubleClick($openSelection)
-    $files.Add_KeyDown({
-        param($sender, $eventArgs)
-        if ($eventArgs.KeyCode -eq 'Enter') {
-            $eventArgs.SuppressKeyPress = $true
-            & $openSelection
-        }
-    }.GetNewClosure())
+    $files.Add_ItemActivate($openSelection)
     $play.Add_Click({ $media.Play() }.GetNewClosure())
     $pause.Add_Click({ $media.Pause() }.GetNewClosure())
     $seek.Add_ValueChanged({
@@ -479,6 +779,7 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     $positionTimer = New-Object System.Windows.Forms.Timer
     $positionTimer.Interval = 300
     $positionTimer.Add_Tick({
+        & $showTime
         if ($seek.IsEnabled -and -not $seek.IsMouseCaptureWithin) {
             $position = $media.Position.Ticks / $media.NaturalDuration.TimeSpan.Ticks
             $state.UpdatingSeek = $true
@@ -487,17 +788,24 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
         }
     }.GetNewClosure())
     $window.Add_FormClosed({
+        & $cancelScan
+        $scanTimer.Dispose()
         $positionTimer.Dispose()
         $media.Close()
         $media.Source = $null
+        $libraryTips.Dispose()
+        $title.Font.Dispose()
     }.GetNewClosure())
     try {
-        & $showDirectory $root
+        $workingArea = [System.Windows.Forms.Screen]::FromControl($form).WorkingArea
+        $window.Size = [Drawing.Size]::new([Math]::Min($window.Width, $workingArea.Width), [Math]::Min($window.Height, $workingArea.Height))
+        $window.Add_Shown({ & $showDirectory $root; [void]$files.Focus() }.GetNewClosure())
         $window.Show($form)
         $script:privatePlayer = $window
         $positionTimer.Start()
-        [void]$files.Focus()
     } catch {
+        & $cancelScan
+        $scanTimer.Dispose()
         $positionTimer.Dispose()
         $window.Dispose()
         throw
