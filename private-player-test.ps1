@@ -1,3 +1,4 @@
+param([string]$VideoSample)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'FolderLock.ps1') -LibraryOnly
 [System.Windows.Forms.Application]::SetUnhandledExceptionMode('ThrowException')
@@ -10,7 +11,8 @@ $mount = $null
 $form = $null
 try {
     [void][IO.Directory]::CreateDirectory((Join-Path $root 'nested'))
-    [IO.File]::WriteAllText((Join-Path $root 'Clip.mp4'), 'root sample')
+    if ($VideoSample) { Copy-Item -LiteralPath $VideoSample -Destination (Join-Path $root 'Clip.mp4') }
+    else { [IO.File]::WriteAllText((Join-Path $root 'Clip.mp4'), 'root sample') }
     [IO.File]::WriteAllText((Join-Path $root 'nested\Clip.mp4'), 'nested sample')
     [IO.File]::WriteAllText((Join-Path $root 'nested\ignore.txt'), 'not a video')
     [IO.File]::SetLastWriteTimeUtc((Join-Path $root 'Clip.mp4'), [DateTime]::new(2024, 1, 1))
@@ -47,6 +49,49 @@ $dialog.Add_Shown({
     $search = $window.Controls | Where-Object { $_ -is [System.Windows.Forms.TextBox] -and -not $_.ReadOnly }
     $sort = $window.Controls | Where-Object { $_ -is [System.Windows.Forms.ComboBox] } | Select-Object -First 1
     if ($list.Items.Count -ne 2 -or $list.Items[0].Tag -isnot [IO.DirectoryInfo]) { throw 'Root did not show folders before videos.' }
+    $appearance = $window.Controls['PlayerAppearance']
+    if (-not [System.Windows.Forms.SystemInformation]::HighContrast) {
+        $appearance.SelectedIndex = 1
+        if ($list.BackColor -ne [Drawing.Color]::White -or $search.ForeColor.GetBrightness() -gt 0.4) { throw 'Light mode did not apply readable list and input colors.' }
+        $appearance.SelectedIndex = 2
+        if ($list.BackColor.GetBrightness() -gt 0.3 -or $search.ForeColor.GetBrightness() -lt 0.7) { throw 'Dark mode did not apply readable list and input colors.' }
+    }
+    $list.Items[1].Selected = $true
+    $changeView = $window.Controls['ChangeMediaView']
+    $changeView.PerformClick()
+    if ($list.View -ne 'LargeIcon' -or $list.SelectedItems[0].Tag.Name -cne 'Clip.mp4') { throw 'The preview view lost the selected video.' }
+    if ($VideoSample) {
+        $images = $list.GetType().GetField('images', 'Instance,NonPublic').GetValue($list)
+        $screenPath = $drive + '\Clip.mp4'
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        while (-not $images.ContainsKey($screenPath) -and [DateTime]::UtcNow -lt $deadline) {
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 25
+        }
+        if (-not $images.ContainsKey($screenPath) -or -not $images[$screenPath]) { throw 'The preview view did not decode the video sample.' }
+        if ($images[$screenPath].Width -gt 160 -or $images[$screenPath].Height -gt 100) { throw 'The video preview exceeds the thumbnail size.' }
+    }
+    $normalSize = $window.Size
+    $window.Size = $window.MinimumSize
+    $list.BeginUpdate()
+    try {
+        foreach ($number in 1..18) {
+            $folder = [System.Windows.Forms.ListViewItem]::new("Preview layout $number", 0)
+            $folder.Tag = $directory
+            [void]$list.Items.Add($folder)
+        }
+    } finally { $list.EndUpdate() }
+    [System.Windows.Forms.Application]::DoEvents()
+    $first = $list.Items[0].GetBounds('Icon')
+    $second = $list.Items[1].GetBounds('Icon')
+    $third = $list.Items[2].GetBounds('Icon')
+    if ($first.Y -ne $second.Y -or $second.X -le $first.X -or $third.Y -le $first.Y -or $third.X -ne $first.X) {
+        throw "Expected exactly two previews per row at minimum window size with a scrollbar. Got $first, $second, $third."
+    }
+    while ($list.Items.Count -gt 2) { $list.Items.RemoveAt($list.Items.Count - 1) }
+    $window.Size = $normalSize
+    $changeView.PerformClick()
+    if ($list.View -ne 'Details' -or $list.SelectedItems[0].Tag.Name -cne 'Clip.mp4') { throw 'Returning to the list lost the selected video.' }
     $search.Text = 'cLiP.MP4'
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     while ($list.Items.Count -ne 2 -and [DateTime]::UtcNow -lt $deadline) {
@@ -85,7 +130,7 @@ $dialog.Add_Shown({
     [void]$notes.Remove('nested\Clip.mp4')
     $mount.WriteMediaNotes($notes)
     if ($mount.ReadMediaNotes().ContainsKey('nested\Clip.mp4')) { throw 'Clearing a note did not persist.' }
-    Write-Host 'Private player search, sorting and encrypted notes passed.'
+    Write-Host 'Private player appearance, preview view, search, sorting and encrypted notes passed.'
 } finally {
     if ($script:privatePlayer -and -not $script:privatePlayer.IsDisposed) { $script:privatePlayer.Close() }
     if ($form) { $form.Dispose() }

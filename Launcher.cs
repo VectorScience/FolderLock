@@ -49,6 +49,7 @@ internal static class Launcher
             ExtractResource("FolderLock.ps1", scriptPath);
             ExtractResource("FolderLock.ico", iconPath);
             ExtractResource("VaultEngine.cs", Path.Combine(appDirectory, "VaultEngine.cs"));
+            ExtractResource("PrivatePlayerView.cs", Path.Combine(appDirectory, "PrivatePlayerView.cs"));
             ExtractResource("Legacy-FolderLock.ps1", Path.Combine(appDirectory, "Legacy-FolderLock.ps1"));
             ExtractResource("Prepare-Dependencies.ps1", Path.Combine(appDirectory, "Prepare-Dependencies.ps1"));
             string rclone = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rclone.exe");

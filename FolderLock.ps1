@@ -4,6 +4,11 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 if (-not ('FolderLock.VaultEngine' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'VaultEngine.cs') -ReferencedAssemblies System.Web.Extensions,System.Core }
+function Initialize-PrivatePlayerView {
+    if (-not ('FolderLock.PlayerLibraryView' -as [type])) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'PrivatePlayerView.cs') -ReferencedAssemblies System.Core,System.Drawing,System.Windows.Forms
+    }
+}
 if (-not $RclonePath) {
     foreach ($candidate in @((Join-Path $PSScriptRoot 'rclone.exe'), (Join-Path $PSScriptRoot 'build\tools\rclone.exe'))) {
         if (Test-Path -LiteralPath $candidate) { $RclonePath = $candidate; break }
@@ -245,6 +250,7 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     }
 
     Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,WindowsFormsIntegration
+    Initialize-PrivatePlayerView
     $window = New-Object System.Windows.Forms.Form
     $window.Text = 'FolderLock · 私密播放器'
     $window.Tag = $mount
@@ -257,7 +263,7 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     $root = [IO.DirectoryInfo]::new($mount.Drive.TrimEnd('\') + '\')
     $state = @{
         Directory = $root; Browse = $null; Index = $null; Scan = $null; Cancellation = $null
-        Ready = $false; UpdatingSeek = $false; FullScreen = $false; Notes = $null
+        Ready = $false; UpdatingSeek = $false; FullScreen = $false; Notes = $null; NextAppearanceCheck = [DateTime]::UtcNow
     }
     $loadNotes = {
         try { $state.Notes = $mount.ReadMediaNotes(); $state.NotesError = $null }
@@ -302,7 +308,7 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     $libraryStatus.SetBounds(16, 121, 356, 21)
     $window.Controls.Add($libraryStatus)
 
-    $files = New-Object System.Windows.Forms.ListView
+    $files = New-Object FolderLock.PlayerLibraryView
     $files.AccessibleName = '媒体列表'
     $files.View = 'Details'
     $files.HeaderStyle = 'Nonclickable'
@@ -325,6 +331,12 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     $editNote.SetBounds(136, 527, 104, 32)
     $editNote.Anchor = 'Bottom, Left'
     $window.Controls.Add($editNote)
+    $changeView = New-Object System.Windows.Forms.Button
+    $changeView.Name = 'ChangeMediaView'
+    $changeView.Text = '预览图视图'
+    $changeView.SetBounds(248, 527, 124, 32)
+    $changeView.Anchor = 'Bottom, Left'
+    $window.Controls.Add($changeView)
     $selection = New-Object System.Windows.Forms.Label
     $selection.AccessibleName = '所选项目的位置'
     $selection.AutoEllipsis = $true
@@ -341,11 +353,69 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     $notePreview.Anchor = 'Bottom, Left'
     $window.Controls.Add($notePreview)
 
+    $preview = @{ Reader = $null; Job = $null; Source = $null; Path = $null; Unavailable = $false }
+    $previewTimer = New-Object System.Windows.Forms.Timer
+    $previewTimer.Interval = 90
+    $stopPreviews = {
+        $previewTimer.Stop()
+        if ($preview.Source) {
+            $preview.Source.Cancel()
+            [FolderLock.PlayerPreviewReader]::Discard($preview.Job)
+            $preview.Source.Dispose()
+            $preview.Source = $preview.Job = $preview.Path = $null
+        }
+    }.GetNewClosure()
+    $previewTimer.Add_Tick({
+        if ($preview.Job) {
+            if (-not $preview.Job.IsCompleted) { return }
+            try { $bitmap = $preview.Job.GetAwaiter().GetResult() }
+            catch { $bitmap = $null }
+            $files.ShowPreview($preview.Path, $bitmap)
+            $preview.Source.Dispose()
+            $preview.Source = $preview.Job = $preview.Path = $null
+        }
+        $path = $files.NextPreview()
+        if ($path) {
+            $preview.Path = $path
+            $preview.Source = [Threading.CancellationTokenSource]::new()
+            $preview.Job = $preview.Reader.Read($path, $preview.Source.Token)
+        }
+    }.GetNewClosure())
+    $changeView.Add_Click({
+        $row = if ($files.SelectedItems.Count) { $files.SelectedItems[0] }
+        if ($files.View -eq 'Details') {
+            if (-not $preview.Reader -and -not $preview.Unavailable) {
+                try {
+                    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+                    $preview.Reader = [FolderLock.PlayerPreviewReader]::new(
+                        [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime],
+                        [Windows.Media.Editing.MediaClip,Windows.Media.Editing,ContentType=WindowsRuntime],
+                        [Windows.Media.Editing.MediaComposition,Windows.Media.Editing,ContentType=WindowsRuntime],
+                        [Windows.Media.Editing.VideoFramePrecision,Windows.Media.Editing,ContentType=WindowsRuntime],
+                        [System.WindowsRuntimeSystemExtensions], [System.IO.WindowsRuntimeStreamExtensions])
+                } catch { $preview.Unavailable = $true }
+            }
+            $files.PreviewAvailable = -not $preview.Unavailable
+            $files.View = 'LargeIcon'
+            $files.ArrangePreviews()
+            $files.AccessibleName = '媒体预览图'
+            $changeView.Text = '详细列表'
+            if ($files.PreviewAvailable) { $previewTimer.Start() }
+        } else {
+            & $stopPreviews
+            $files.View = 'Details'
+            $files.AccessibleName = '媒体列表'
+            $changeView.Text = '预览图视图'
+        }
+        if ($row) { $row.Selected = $row.Focused = $true; $row.EnsureVisible() }
+        $files.Invalidate()
+    }.GetNewClosure())
+
     $updateSelection = {
         $entry = if ($files.SelectedItems.Count) { $files.SelectedItems[0].Tag }
         $isVideo = $entry -is [IO.FileInfo]
         $open.Enabled = $null -ne $entry
-        $open.Text = if ($isVideo) { '播放选中视频' } else { '打开文件夹' }
+        $open.Text = if ($isVideo) { '播放视频' } else { '打开文件夹' }
         $editNote.Enabled = $isVideo -and $null -ne $state.Notes
         $editNote.Text = '写备注'
         $relative = if ($entry) { [FolderLock.PrivateMediaLibrary]::RelativePath($root, $entry) }
@@ -376,7 +446,7 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
             $selectedRow = $null
             foreach ($entry in $entries) {
                 $name = if ($entry -is [IO.DirectoryInfo]) { '[' + $entry.Name + ']' } else { $entry.Name }
-                $row = [System.Windows.Forms.ListViewItem]::new($name)
+                $row = [System.Windows.Forms.ListViewItem]::new($name, 0)
                 $row.Tag = $entry
                 $row.ToolTipText = [FolderLock.PrivateMediaLibrary]::RelativePath($root, $entry)
                 [void]$row.SubItems.Add($entry.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))
@@ -453,6 +523,9 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     $sort.Add_SelectedIndexChanged($renderLibrary)
     $refresh.Add_Click({
         & $cancelScan
+        & $stopPreviews
+        $files.ClearPreviews()
+        if ($files.View -eq 'LargeIcon' -and $files.PreviewAvailable) { $previewTimer.Start() }
         $state.Index = $state.ScanError = $null
         & $loadNotes
         & $showDirectory $state.Directory
@@ -500,6 +573,13 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
         $cancel.DialogResult = 'Cancel'
         $cancel.SetBounds(420, 258, 84, 30)
         $dialog.Controls.Add($cancel)
+        $dialog.BackColor = $state.Palette.Background
+        $dialog.ForeColor = $state.Palette.Text
+        $editor.BackColor = $state.Palette.Surface
+        $editor.ForeColor = $state.Palette.Text
+        $hint.ForeColor = $state.Palette.Secondary
+        $state.Palette.StyleButton($save, $true)
+        $state.Palette.StyleButton($cancel, $false)
         $dialog.CancelButton = $cancel
         $dialog.ActiveControl = $editor
         $editor.SelectionStart = $editor.TextLength
@@ -530,10 +610,19 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     $title.AutoEllipsis = $true
     $title.UseMnemonic = $false
     $title.Font = [Drawing.Font]::new($window.Font.FontFamily, 14, [Drawing.FontStyle]::Bold)
-    $title.SetBounds(396, 15, 708, 32)
+    $title.SetBounds(396, 15, 544, 32)
     $title.Anchor = 'Top, Left, Right'
     $window.Controls.Add($title)
     $libraryTips.SetToolTip($title, $title.Text)
+    $appearance = New-Object System.Windows.Forms.ComboBox
+    $appearance.Name = 'PlayerAppearance'
+    $appearance.AccessibleName = '播放器外观'
+    $appearance.DropDownStyle = 'DropDownList'
+    $appearance.Items.AddRange(@('跟随系统', '亮色模式', '暗色模式'))
+    $appearance.SelectedIndex = 0
+    $appearance.SetBounds(966, 17, 138, 28)
+    $appearance.Anchor = 'Top, Right'
+    $window.Controls.Add($appearance)
     $notice = New-Object System.Windows.Forms.Label
     $notice.Text = '双击视频或按 Enter 播放。'
     $notice.AccessibleName = '播放状态'
@@ -614,27 +703,71 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     $keyHint.Anchor = 'Bottom, Left, Right'
     $window.Controls.Add($keyHint)
 
-    if (-not [System.Windows.Forms.SystemInformation]::HighContrast) {
-        $background = [Drawing.Color]::FromArgb(23, 29, 39)
-        $surface = [Drawing.Color]::FromArgb(33, 43, 57)
-        $foreground = [Drawing.Color]::FromArgb(238, 244, 252)
-        $muted = [Drawing.Color]::FromArgb(179, 195, 215)
-        $window.BackColor = $background
-        $window.ForeColor = $foreground
-        foreach ($control in @($search, $sort, $files, $notePreview, $speed)) {
-            $control.BackColor = $surface
-            $control.ForeColor = $foreground
+    $buttons = @($up, $refresh, $clearSearch, $open, $editNote, $changeView, $play, $pause, $fullScreen)
+    $combos = @($sort, $speed, $appearance)
+    $applyAppearance = {
+        $highContrast = [System.Windows.Forms.SystemInformation]::HighContrast
+        $dark = $appearance.SelectedIndex -eq 2
+        if ($appearance.SelectedIndex -eq 0 -and -not $highContrast) {
+            $light = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize', 'AppsUseLightTheme', 1)
+            $dark = $null -ne $light -and $light -eq 0
         }
-        foreach ($control in @($selection, $libraryStatus, $keyHint, $time, $notice)) { $control.ForeColor = $muted }
-        foreach ($button in @($up, $refresh, $clearSearch, $open, $editNote, $play, $pause, $fullScreen)) {
-            $button.FlatStyle = 'Flat'
-            $button.BackColor = $surface
-            $button.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(115, 139, 168)
-            $button.FlatAppearance.MouseOverBackColor = [Drawing.Color]::FromArgb(56, 76, 101)
+        if ($state.Palette -and $state.Dark -eq $dark -and $state.HighContrast -eq $highContrast) { return }
+        $state.Dark = $dark
+        $state.HighContrast = $highContrast
+        $palette = [FolderLock.PlayerPalette]::new($dark, $highContrast)
+        $state.Palette = $palette
+        $window.BackColor = $palette.Background
+        $window.ForeColor = $palette.Text
+        $window.Invalidate($true)
+        if ($window.IsHandleCreated) { [FolderLock.PlayerPalette]::ApplyTitleBar($window.Handle, $dark -and -not $highContrast) }
+        foreach ($control in (@($search, $notePreview) + $combos)) {
+            $control.BackColor = $palette.Surface
+            $control.ForeColor = $palette.Text
         }
-        $open.BackColor = [Drawing.Color]::FromArgb(33, 85, 140)
-        $seekHost.BackColor = $background
+        foreach ($control in @($selection, $libraryStatus, $keyHint, $time, $notice)) { $control.ForeColor = $palette.Secondary }
+        foreach ($button in $buttons) { $palette.StyleButton($button, $button -eq $open) }
+        $files.ApplyPalette($palette)
+        $seekHost.BackColor = $palette.Background
+        $seek.Foreground = [System.Windows.Media.SolidColorBrush]::new([System.Windows.Media.Color]::FromRgb($palette.Focus.R, $palette.Focus.G, $palette.Focus.B))
+    }.GetNewClosure()
+    foreach ($combo in $combos) {
+        $combo.DrawMode = 'OwnerDrawFixed'
+        $combo.Add_DrawItem({
+            param($sender, $eventArgs)
+            if ($eventArgs.Index -lt 0) { return }
+            $palette = $state.Palette
+            $selected = [bool]($eventArgs.State -band [System.Windows.Forms.DrawItemState]::Selected)
+            $background = if ($selected) { $palette.Selected } else { $palette.Surface }
+            $foreground = if ($selected) { $palette.SelectedText } else { $palette.Text }
+            if (-not $sender.Enabled) { $foreground = $palette.Secondary }
+            $brush = [Drawing.SolidBrush]::new($background)
+            try { $eventArgs.Graphics.FillRectangle($brush, $eventArgs.Bounds) } finally { $brush.Dispose() }
+            [System.Windows.Forms.TextRenderer]::DrawText($eventArgs.Graphics, [string]$sender.Items[$eventArgs.Index],
+                $sender.Font, $eventArgs.Bounds, $foreground, 'VerticalCenter, SingleLine, EndEllipsis, NoPrefix')
+            $eventArgs.DrawFocusRectangle()
+        }.GetNewClosure())
     }
+    foreach ($button in $buttons) {
+        $button.Add_Paint({
+            param($sender, $eventArgs)
+            $palette = $state.Palette
+            if (-not $sender.Enabled) {
+                $bounds = $sender.ClientRectangle
+                $bounds.Inflate(-2, -2)
+                $brush = [Drawing.SolidBrush]::new($palette.Surface)
+                try { $eventArgs.Graphics.FillRectangle($brush, $bounds) } finally { $brush.Dispose() }
+                [System.Windows.Forms.TextRenderer]::DrawText($eventArgs.Graphics, $sender.Text, $sender.Font,
+                    $bounds, $palette.Secondary, 'HorizontalCenter, VerticalCenter, SingleLine')
+            } elseif ($sender.Focused) {
+                $bounds = $sender.ClientRectangle
+                $bounds.Inflate(-3, -3)
+                [System.Windows.Forms.ControlPaint]::DrawFocusRectangle($eventArgs.Graphics, $bounds, $palette.Focus, $sender.BackColor)
+            }
+        }.GetNewClosure())
+    }
+    $appearance.Add_SelectedIndexChanged($applyAppearance)
+    & $applyAppearance
 
     $toggleFullScreen = {
         $window.SuspendLayout()
@@ -703,14 +836,15 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
             $eventArgs.SuppressKeyPress = $true
             return
         }
-        if ($eventArgs.KeyCode -in @('Left', 'Right') -and ($search.Focused -or $notePreview.Focused -or $sort.Focused)) { return }
+        if ($eventArgs.KeyCode -in @('Left', 'Right') -and ($search.Focused -or $notePreview.Focused -or $sort.Focused -or
+            $appearance.Focused -or ($files.Focused -and $files.View -eq 'LargeIcon'))) { return }
         if (& $playbackKey $eventArgs.KeyCode.ToString() $eventArgs.Control) { $eventArgs.SuppressKeyPress = $true }
     }.GetNewClosure())
     $previewArrows = {
         param($sender, $eventArgs)
         if ($eventArgs.KeyCode -in @('Left', 'Right')) { $eventArgs.IsInputKey = $true }
     }
-    foreach ($control in @($window, $files, $up, $open, $play, $pause, $speed, $fullScreen, $refresh, $clearSearch, $editNote)) {
+    foreach ($control in @($window, $files, $up, $open, $play, $pause, $speed, $fullScreen, $refresh, $clearSearch, $editNote, $changeView)) {
         $control.Add_PreviewKeyDown($previewArrows)
     }
     $seek.Add_PreviewKeyDown({
@@ -779,6 +913,10 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     $positionTimer = New-Object System.Windows.Forms.Timer
     $positionTimer.Interval = 300
     $positionTimer.Add_Tick({
+        if ([DateTime]::UtcNow -ge $state.NextAppearanceCheck) {
+            $state.NextAppearanceCheck = [DateTime]::UtcNow.AddSeconds(2)
+            & $applyAppearance
+        }
         & $showTime
         if ($seek.IsEnabled -and -not $seek.IsMouseCaptureWithin) {
             $position = $media.Position.Ticks / $media.NaturalDuration.TimeSpan.Ticks
@@ -789,7 +927,9 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     }.GetNewClosure())
     $window.Add_FormClosed({
         & $cancelScan
+        & $stopPreviews
         $scanTimer.Dispose()
+        $previewTimer.Dispose()
         $positionTimer.Dispose()
         $media.Close()
         $media.Source = $null
@@ -799,13 +939,19 @@ function Show-PrivatePlayer([FolderLock.Mount]$mount) {
     try {
         $workingArea = [System.Windows.Forms.Screen]::FromControl($form).WorkingArea
         $window.Size = [Drawing.Size]::new([Math]::Min($window.Width, $workingArea.Width), [Math]::Min($window.Height, $workingArea.Height))
-        $window.Add_Shown({ & $showDirectory $root; [void]$files.Focus() }.GetNewClosure())
+        $window.Add_Shown({
+            [FolderLock.PlayerPalette]::ApplyTitleBar($window.Handle, $state.Dark -and -not $state.HighContrast)
+            & $showDirectory $root
+            [void]$files.Focus()
+        }.GetNewClosure())
         $window.Show($form)
         $script:privatePlayer = $window
         $positionTimer.Start()
     } catch {
         & $cancelScan
+        & $stopPreviews
         $scanTimer.Dispose()
+        $previewTimer.Dispose()
         $positionTimer.Dispose()
         $window.Dispose()
         throw

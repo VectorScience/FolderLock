@@ -24,6 +24,7 @@ Copy-Item -LiteralPath $icon -Destination (Join-Path $dist 'FolderLock-brand-v1.
 
 $script = Join-Path $root 'FolderLock.ps1'
 $engine = Join-Path $root 'VaultEngine.cs'
+$playerView = Join-Path $root 'PrivatePlayerView.cs'
 $legacy = Join-Path $root 'Legacy-FolderLock.ps1'
 $dependencies = Join-Path $root 'Prepare-Dependencies.ps1'
 $rclone = Join-Path $root 'rclone.exe'
@@ -42,7 +43,8 @@ $arguments = @(
     '/nologo', '/target:winexe', '/platform:anycpu', '/optimize+',
     "/out:$executable", "/win32icon:$icon",
     "/resource:$script,FolderLock.ps1", "/resource:$icon,FolderLock.ico",
-    "/resource:$engine,VaultEngine.cs", "/resource:$legacy,Legacy-FolderLock.ps1", "/resource:$dependencies,Prepare-Dependencies.ps1",
+    "/resource:$engine,VaultEngine.cs", "/resource:$playerView,PrivatePlayerView.cs",
+    "/resource:$legacy,Legacy-FolderLock.ps1", "/resource:$dependencies,Prepare-Dependencies.ps1",
     '/reference:System.Windows.Forms.dll', $launcher
 )
 & $compiler @arguments
